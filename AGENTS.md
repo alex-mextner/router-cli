@@ -21,6 +21,8 @@ fully typed (mypy strict), zero third-party runtime dependencies.
 | `commands/_common.py` | shared options, router/driver/user resolution, output, and `run_plan` — the ONLY path a write takes |
 | `commands/_area.py`, `_lists.py` | the generic `show / keys / set k=v` and `show / add / rm / clear` commands |
 | `device_selector.py` | device arguments: MAC (any format) / current IP / name or unique prefix, resolved in the local DB |
+| `dhcp_source.py` / `dhcp_cache.py` | bounded read-only dnsmasq file sources, private definitions, source-owned identity snapshots; no presence observations |
+| `commands/dhcp_source.py` | register/read/refresh/remove supplemental DHCP sources; remote reads occur outside the brief local configuration lock |
 | `completion.py` | shell completion engine (introspects each command's argparse parser) + bash/zsh/fish scripts |
 | `http.py` | `HttpRequest` (read/login/logout/write kinds), `HttpTransport` (urllib, write gate, path guard, same-host http->https upgrade, unverified TLS for LAN addresses only), `DryRunTransport`, request rendering + redaction |
 | `htmlform.py` | browser-accurate HTML form model (successful controls), tables, embedded `var x = '{json}'` blobs |

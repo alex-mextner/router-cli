@@ -48,7 +48,7 @@ _EXAMPLE_COLUMN = 44
 _GROUPS = (
     ("setup", ("login", "logout", "doctor", "detect", "drivers", "install-skill", "completion")),
     ("look", ("status", "devices", "leases", "wan", "cm", "telephony")),
-    ("inventory", ("inventory", "scan", "alias", "oui")),
+    ("inventory", ("inventory", "dhcp-source", "scan", "alias", "oui")),
     ("change", ("reserve", "unreserve", "dhcp", "lan", "wifi", "wifi-acl", "wps", "port-forward")),
     ("security", ("firewall", "filter", "dmz", "options", "parental", "password")),
     ("more", ("vpn", "nas", "settings", "lists", "reboot", "raw")),

@@ -111,6 +111,72 @@ on the router.
 On the Ubee a static lease has no name field; `--name` is kept as a local alias in the
 inventory instead (and shows up as the device's `hostname` there).
 
+## External dnsmasq DHCP sources
+
+The DHCP server may live on a different machine from the gateway. Register it as a
+supplemental source without changing the default router:
+
+```bash
+router dhcp-source add lab --ssh dhcp-box \
+  --lease-file /var/lib/dnsmasq/dnsmasq.leases \
+  --config-file /etc/dnsmasq.conf
+router dhcp-source leases lab --match test-pi       # live read; no inventory update
+router dhcp-source leases lab --reserved --json
+router dhcp-source refresh lab                     # merge into the local inventory
+router dhcp-source refresh                         # refresh all configured sources
+router dhcp-source list --json                     # last success, errors and conflicts
+router dhcp-source leases lab --cached             # no network access
+router inventory list --filter reserved --json
+router inventory history test-pi --json            # existing name/MAC/IP selectors
+router dhcp-source remove lab                      # local definition and cache only
+```
+
+Omit `--ssh` to read local files. Paths must be absolute. Source definitions are saved
+atomically as mode 0600 in `$ROUTER_CLI_CONFIG_DIR/dhcp-sources.json` (by default
+`~/.config/router-cli/dhcp-sources.json`). It contains names, paths, an SSH destination
+and an internal generation used to reject results from removed/replaced definitions;
+credentials remain in the existing OpenSSH configuration/key agent. To
+change a source's paths through the CLI, remove and add it again. Hand-edited definitions
+must be followed by `refresh` to reconcile cached data.
+
+SSH uses batch authentication and strict existing host-key trust. It does not prompt,
+accept new keys, forward agents, change the remote configuration, use sudo, or run a
+configurable shell command. The remote host needs Python 3. Files must be regular UTF-8
+files, each at most 512 KiB. One SSH read has a 15-second overall deadline and an 8 MiB
+combined output limit. SSH sources currently require a Unix client; local sources also
+work on Windows.
+
+The reader handles dnsmasq's IPv4 lease file (including expiry 0 for an infinite lease)
+and unconditional single-Ethernet-MAC/IPv4 `dhcp-host=` reservations, optional hostnames,
+lease durations, `set:` tags and trailing comments. A reservation without a current
+lease is listed with `active: false`. IPv6, non-Ethernet leases, shared multi-MAC
+reservations, wildcard/client-ID/conditional host definitions, quoted values and
+included config/host files are explicitly reported as omitted; includes are
+never followed. The configured file must be the active dnsmasq config, and warnings mean
+the reservation list is partial. A malformed IPv4 lease file fails the refresh instead
+of replacing a good snapshot with an empty one.
+
+DHCP data supplements identity; a valid lease does **not** prove that a device is online.
+Refresh never changes the primary router, polling timestamps, manual aliases, presence
+samples or first/last-seen observations. Discovery-owned current addresses win; a valid
+lease can replace an offline device's historical address. Gateway reservations are
+preserved. Source-only devices have no observed timestamps and remain offline until
+discovery sees them. Inventory JSON keeps exactly the existing keys.
+
+Snapshots are owned by source. A successful refresh removes metadata no longer present
+in that source, and removing a source withdraws only its contribution. Failed reads keep
+the previous snapshot and expose the error and last successful refresh through
+`dhcp-source list` / `leases --cached`; expiry is recalculated when reading the cache.
+Snapshots older than 15 minutes are also marked stale; this never changes presence.
+Read-only commands never reconcile/delete cached sources and do not wait for a slow
+refresh. Network reads happen outside the configuration lock; a concurrent remove or
+replacement discards the pending result, even if the same paths are added again.
+Conflicting current source addresses are listed rather than choosing a source arbitrarily.
+This command does not edit DHCP, DNS or reservations; the existing `router dhcp` command
+continues to control only the configured gateway.
+
+Parser reference: [dnsmasq manual](https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html).
+
 ## Settings
 
 Every settings page is an *area* with the same three verbs:
