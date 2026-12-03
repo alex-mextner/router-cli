@@ -62,7 +62,9 @@ THE JSON CONTRACT (consumed by a Home Assistant dashboard — keep it stable; on
     ``services[].expected`` (bool) marks a web UI the kind of device serves (a Creality
     printer's :80) that no scan has confirmed yet; an offline device keeps its services with
     ``reachable: false, error: "offline"``. ``ip`` falls back to the reserved address of a
-    device never seen online.
+    device never seen online. Supplemental DHCP sources also contribute offline devices
+    with no observed timestamps. When current ownership is ambiguous or belongs to
+    another device, ``ip`` is null even if a historical ``reserved_ip`` remains.
 
     ``hostname`` is the local alias if one is set, else the router-reported name, else the
     most recent other name. ``names`` lists all of them, alias first, newest first.
@@ -81,7 +83,7 @@ from __future__ import annotations
 import itertools
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -89,6 +91,8 @@ from typing import Any
 
 from . import fingerprint, icons, oui
 from .config import db_path
+from .dhcp_cache import SCHEMA as DHCP_SCHEMA
+from .dhcp_cache import DhcpCache
 from .models import Device, Reservation, RouterInfo, is_random_mac, normalize_mac
 
 SCHEMA = """
@@ -308,7 +312,7 @@ class Inventory:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, timeout=15)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + DHCP_SCHEMA)
         self._migrate()
         self._local: list[Any] | None = None
         self._host: dict[str, str] | None = None
@@ -686,19 +690,81 @@ class Inventory:
                     "UPDATE devices SET alias_icon = ? WHERE mac = ?", (icon or None, mac)
                 )
 
+    # ── supplemental DHCP identities (never presence observations) ───────────
+    def _dhcp_claims(self, at: int | None = None) -> dict[str, set[str]]:
+        claims = DhcpCache(self.db).address_claims(at)
+        observed = {
+            str(r["mac"]): str(r["ip"])
+            for r in self.db.execute(
+                "SELECT mac, ip FROM devices WHERE online = 1 AND ip IS NOT NULL ORDER BY last_seen"
+            )
+        }
+        for ip, macs in claims.items():
+            claims[ip] = {mac for mac in macs if mac not in observed or observed[mac] == ip}
+        # The last observed owner retains the legacy precedence for shared IPs.
+        for mac, ip in observed.items():
+            if ip in claims:
+                claims[ip] = {mac}
+        return claims
+
+    def _device_rows(self, at: int | None = None) -> list[dict[str, Any]]:
+        rows = {str(r["mac"]): dict(r) for r in self.db.execute("SELECT * FROM devices")}
+        columns = [r["name"] for r in self.db.execute("PRAGMA table_info(devices)")]
+        for mac, hint in DhcpCache(self.db).hints(at).items():
+            if mac not in rows:
+                rows[mac] = dict.fromkeys(columns)
+                rows[mac].update(
+                    mac=mac, online=0, vendor=oui.vendor(mac), random_mac=int(is_random_mac(mac))
+                )
+            row = rows[mac]
+            row["reserved_ip"] = row["reserved_ip"] or hint.reserved_ip
+            if not row["online"]:
+                row["ip"] = hint.ip or row["reserved_ip"] or row["ip"]
+                if hint.ambiguous:
+                    row["ip"] = None
+                    row["dhcp_no_address"] = True
+            row["dhcp_names"] = hint.names
+        claims = self._dhcp_claims(at)
+        for mac, row in rows.items():
+            ip = row["ip"] or row["reserved_ip"]
+            owners = claims.get(ip) if ip else None
+            if not row["online"] and owners and owners != {mac}:
+                # Keep historical data in its tables, but never route a name to
+                # another device's current address or to an ambiguous DHCP claim.
+                row["ip"] = None
+                row["dhcp_no_address"] = True
+        return list(rows.values())
+
     # ── scans ────────────────────────────────────────────────────────────────
-    def mac_for_ip(self, ip: str) -> str | None:
+    def mac_for_ip(self, ip: str, *, allow_ambiguous: bool = False) -> str | None:
+        from ._errors import UsageError
+
         row = self.db.execute(
-            "SELECT mac FROM devices WHERE ip = ? ORDER BY online DESC, last_seen DESC LIMIT 1",
+            "SELECT mac, online FROM devices WHERE ip = ? "
+            "ORDER BY online DESC, last_seen DESC LIMIT 1",
             (ip,),
         ).fetchone()
+        if row and row["online"]:
+            return str(row["mac"])
+        owners = self._dhcp_claims().get(ip, set())
+        if len(owners) > 1:
+            if allow_ambiguous:
+                return None
+            raise UsageError(
+                what=f"multiple devices claim {ip}",
+                why="current DHCP addresses conflict",
+                how="inspect router dhcp-source list --json and the source lease records",
+            )
+        if owners:
+            return next(iter(owners))
+        # No DHCP ownership: preserve the original most-recent legacy lookup.
         return str(row["mac"]) if row else None
 
     def ip_for_mac(self, mac: str) -> str | None:
-        row = self.db.execute(
-            "SELECT ip FROM devices WHERE mac = ?", (normalize_mac(mac),)
-        ).fetchone()
-        return str(row["ip"]) if row and row["ip"] else None
+        mac = normalize_mac(mac)
+        return next(
+            (str(r["ip"]) for r in self._device_rows() if r["mac"] == mac and r["ip"]), None
+        )
 
     def ip_to_mac(self) -> dict[str, str]:
         """Every address a device has had -> its MAC (current IP beats reserved beats history)."""
@@ -713,6 +779,13 @@ class Inventory:
             "SELECT mac, ip FROM devices WHERE ip IS NOT NULL ORDER BY online, last_seen"
         ):
             out[str(r["ip"])] = str(r["mac"])
+        # Current unique DHCP claims replace stale/offline history. Observed
+        # online ownership is already incorporated by _dhcp_claims.
+        for ip, macs in self._dhcp_claims().items():
+            if len(macs) == 1:
+                out[ip] = next(iter(macs))
+            elif macs:
+                out.pop(ip, None)
         return out
 
     def selector_rows(self) -> list[dict[str, Any]]:
@@ -722,13 +795,12 @@ class Inventory:
         (router, reservation, reverse DNS, mDNS, NetBIOS), de-duplicated, alias first.
         """
         out: list[dict[str, Any]] = []
-        rows = self.db.execute(
-            "SELECT mac, ip, hostname, alias_name, online, last_seen FROM devices "
-            "ORDER BY online DESC, last_seen DESC, mac"
-        ).fetchall()
+        rows = sorted(self._device_rows(), key=lambda r: r["mac"])
+        rows.sort(key=lambda r: r["last_seen"] or "", reverse=True)
+        rows.sort(key=lambda r: not r["online"])
         for row in rows:
             names: list[str] = []
-            for name in (row["alias_name"], row["hostname"]):
+            for name in (row["alias_name"], row["hostname"], *row.get("dhcp_names", [])):
                 if name and name not in names:
                     names.append(str(name))
             for r in self.db.execute(
@@ -886,7 +958,7 @@ class Inventory:
     ) -> list[dict[str, Any]]:
         now = now or datetime.now(UTC)
         cutoff = (now - (since or timedelta(hours=24))).replace(microsecond=0).isoformat()
-        rows = self.db.execute("SELECT * FROM devices").fetchall()
+        rows = self._device_rows(int(now.timestamp()))
         own = {i.mac: i for i in self.local_ifaces()}
         facts = self._all_facts()
         by_mac = {str(r["mac"]): r for r in rows}
@@ -929,7 +1001,7 @@ class Inventory:
         return items
 
     def _iface_json(
-        self, d: dict[str, Any], row: sqlite3.Row, own: dict[str, Any]
+        self, d: dict[str, Any], row: Mapping[str, Any], own: dict[str, Any]
     ) -> dict[str, Any]:
         local = own.get(d["mac"])
         return {
@@ -954,7 +1026,7 @@ class Inventory:
         macs: list[str],
         facts: dict[str, dict[str, Any]],
         own: dict[str, Any],
-        rows: dict[str, sqlite3.Row] | None = None,
+        rows: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, str]:
         """{mac: primary mac} for every MAC that belongs to a multi-MAC physical device.
 
@@ -997,7 +1069,7 @@ class Inventory:
                     out.setdefault(member, primary)
         return out
 
-    def _names(self, row: sqlite3.Row) -> list[str]:
+    def _names(self, row: Mapping[str, Any]) -> list[str]:
         mac = str(row["mac"])
         name_rows = self.db.execute(
             "SELECT name, source FROM names WHERE mac = ? ORDER BY "
@@ -1008,6 +1080,9 @@ class Inventory:
         names: list[str] = []
         if row["alias_name"]:
             names.append(str(row["alias_name"]))
+        for name in row.get("dhcp_names", []):
+            if name not in names:
+                names.append(str(name))
         for r in name_rows:
             if r["name"] not in names:
                 names.append(str(r["name"]))
@@ -1015,7 +1090,7 @@ class Inventory:
 
     def _device_json(
         self,
-        row: sqlite3.Row,
+        row: Mapping[str, Any],
         facts: dict[str, Any],
         own: dict[str, Any],
         favicons: bool = True,
@@ -1095,7 +1170,7 @@ class Inventory:
             host = socket.gethostname().split(".")[0]
             display = f"{host} ({result.label})" if result.label else host
             friendly = host
-        ip = row["ip"] or row["reserved_ip"]
+        ip = None if row.get("dhcp_no_address") else row["ip"] or row["reserved_ip"]
         services = _with_expected(
             services, result.services, ip, online, set(open_ports) if scan else None
         )

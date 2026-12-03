@@ -47,8 +47,8 @@ def resolve_target(text: str, inv: Inventory | None = None) -> tuple[str, str | 
         ip = validate_ipv4(selector)
         if inv is None:
             with Inventory() as own:
-                return ip, own.mac_for_ip(ip)
-        return ip, inv.mac_for_ip(ip)
+                return ip, own.mac_for_ip(ip, allow_ambiguous=True)
+        return ip, inv.mac_for_ip(ip, allow_ambiguous=True)
     if inv is None:
         with Inventory() as own:
             return _target(selector, own)
