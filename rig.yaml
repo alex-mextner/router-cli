@@ -54,7 +54,7 @@ ci:
     codeql:
       enabled: true
       tier: block
-      variant: selfgate
+      variant: selfgate-github-python
     dependency-review:
       enabled: true
       tier: block
@@ -95,7 +95,7 @@ github:
     restrict_deletion: true
     require_linear_history: false
     require_signatures: false
-    admin_bypass: true
+    admin_bypass: false
   merge:
     enabled: true
     squash_merge: true

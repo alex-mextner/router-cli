@@ -1,11 +1,11 @@
-# CodeQL SELF-GATE — for a PRIVATE repo WITHOUT GitHub Advanced Security.
+# CodeQL SELF-GATE — GitHub Action engine with JavaScript, Actions and Python coverage.
 #
 # Without GHAS, the Code Scanning dashboard is unavailable: uploading SARIF 403s
 # ("Advanced Security must be enabled"), so the normal `codeql/workflow.yml` can't gate.
 # This variant runs the SAME analysis but keeps the SARIF LOCAL and gates on it in-job —
 # a required check that fails on findings, with $0 of GHAS and no branch-protection UI.
 #
-# INSTALL: copy to .github/workflows/codeql.yml (use INSTEAD of workflow.yml, not both).
+# INSTALL: set ci.items.codeql.variant: selfgate-github-python in rig.yaml, then rig apply.
 # Give the job a DISTINCT `name:` if your repo also has an orphaned UI "Default Setup"
 # CodeQL whose hollow checks you exempt elsewhere — a distinct name moves THIS gate out
 # of that exemption so your merge gate (e.g. ci/ship) requires it.
@@ -22,11 +22,11 @@
 # reasoned — not a silent baseline. (When `upload:false`, codeql-action does NOT run its
 # own alert-suppression queries, so this gate implements suppression itself.)
 #
-# LANGUAGES / PINNING: same as ci/codeql/workflow.yml — edit the matrix; codeql-action is
-# pinned by major tag per GitHub convention.
+# LANGUAGES / PINNING: the matrix includes javascript-typescript, actions and python.
+# Remote Actions use full commit SHAs; update them through a reviewed catalog change.
 #
 # LANGUAGE NOT PRESENT IN THE REPO (resilience): the matrix ships with a broad default set
-# (javascript-typescript + actions). If a repo has NO source for a matrix language (e.g. a
+# (javascript-typescript + actions + python). If a repo has NO source for a matrix language (e.g. a
 # Python-only CLI has zero JS/TS), CodeQL's buildless extractor errors with "No source code
 # seen" (exit 32) and the analyze step HARD-FAILS — which would block the gate on a repo it
 # was never meant to scan. To stay resilient, a preflight step detects whether the repo
@@ -133,7 +133,7 @@ jobs:
 
       - name: Initialize CodeQL
         if: steps.detect.outputs.has_source == 'true'
-        uses: github/codeql-action/init@v4
+        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -141,7 +141,7 @@ jobs:
 
       - name: Perform CodeQL Analysis
         if: steps.detect.outputs.has_source == 'true'
-        uses: github/codeql-action/analyze@v4
+        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea
         with:
           category: '/language:${{ matrix.language }}'
           # No GHAS → the dashboard upload 403s. Keep the SARIF, gate on it below.
@@ -152,7 +152,7 @@ jobs:
         # Publish the raw SARIF even on a gate failure, so it's downloadable
         # (`gh run download`) for triage. Skipped when the language wasn't analyzed.
         if: always() && steps.detect.outputs.has_source == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: codeql-sarif-${{ matrix.language }}
           path: sarif-results/*.sarif
@@ -192,9 +192,11 @@ jobs:
           # at the first non-comment / blank line so a marker can't leak across steps. Keeps
           # suppressions greppable + reviewable — not a silent baseline.
           is_source_suppressed() {
-            local rid="$1" src="$2" line="$3" n txt
+            local rid="$1" src="$2" line="$3" n txt re escaped_rid
             # Match `//` or `#` (with optional indent), then `codeql[<exact rule id>]`.
-            local re="(//|#)[[:space:]]*codeql\[$(printf '%s' "$rid" | sed 's/[][\.*^$/]/\\&/g')\]"
+            # `local x="$(cmd)"` masks cmd's exit status (shellcheck SC2155), so declare, then assign.
+            escaped_rid="$(printf '%s' "$rid" | sed 's/[][\.*^$/]/\\&/g')"
+            re="(//|#)[[:space:]]*codeql\[${escaped_rid}\]"
             # Any line whose first non-space char is `#` or `//` counts as a comment line.
             local comment_re='^[[:space:]]*(#|//)'
             [ -f "$src" ] || return 1
