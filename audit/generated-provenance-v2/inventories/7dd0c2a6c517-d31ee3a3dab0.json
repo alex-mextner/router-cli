@@ -1,0 +1,35 @@
+{
+  "source_id": "7dd0c2a6c517",
+  "source_root": "/mnt/wd500/home-offload/Documents/Codex/2026-10-09/task-6/router-integration",
+  "path": "/mnt/wd500/home-offload/Documents/Codex/2026-10-09/task-6/router-integration/router_cli/_vendor/__pycache__",
+  "relative": "router_cli/_vendor/__pycache__",
+  "signature": {
+    "device": 2081,
+    "inode": 8286393,
+    "mode": 509,
+    "bytes": 4096,
+    "mtime_ns": 1791561903947700540,
+    "ctime_ns": 1792082760054958042,
+    "uid": 1000,
+    "gid": 1000,
+    "nlink": 2,
+    "kind": "directory"
+  },
+  "directories": [],
+  "files": [
+    {
+      "device": 2081,
+      "inode": 8287407,
+      "mode": 436,
+      "bytes": 481,
+      "mtime_ns": 1791561903947700540,
+      "ctime_ns": 1792082760054459393,
+      "uid": 1000,
+      "gid": 1000,
+      "nlink": 1,
+      "kind": "file",
+      "relative": "__init__.cpython-314.pyc"
+    }
+  ],
+  "errors": []
+}

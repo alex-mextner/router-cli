@@ -1,0 +1,100 @@
+{
+  "source_id": "7dd0c2a6c517",
+  "source_root": "/mnt/wd500/home-offload/Documents/Codex/2026-10-09/task-6/router-integration",
+  "path": "/mnt/wd500/home-offload/Documents/Codex/2026-10-09/task-6/router-integration/router_cli/drivers/__pycache__",
+  "relative": "router_cli/drivers/__pycache__",
+  "signature": {
+    "device": 2081,
+    "inode": 8286463,
+    "mode": 509,
+    "bytes": 4096,
+    "mtime_ns": 1791561903927413945,
+    "ctime_ns": 1792082760208577117,
+    "uid": 1000,
+    "gid": 1000,
+    "nlink": 2,
+    "kind": "directory"
+  },
+  "directories": [],
+  "files": [
+    {
+      "device": 2081,
+      "inode": 8287545,
+      "mode": 436,
+      "bytes": 36824,
+      "mtime_ns": 1791561903896074341,
+      "ctime_ns": 1792082760178542519,
+      "uid": 1000,
+      "gid": 1000,
+      "nlink": 1,
+      "kind": "file",
+      "relative": "miwifi.cpython-314.pyc"
+    },
+    {
+      "device": 2081,
+      "inode": 8287548,
+      "mode": 436,
+      "bytes": 80955,
+      "mtime_ns": 1791561903914152852,
+      "ctime_ns": 1792082760208243600,
+      "uid": 1000,
+      "gid": 1000,
+      "nlink": 1,
+      "kind": "file",
+      "relative": "ubee_evw32c.cpython-314.pyc"
+    },
+    {
+      "device": 2081,
+      "inode": 8287546,
+      "mode": 436,
+      "bytes": 43551,
+      "mtime_ns": 1791561903903600514,
+      "ctime_ns": 1792082760182111694,
+      "uid": 1000,
+      "gid": 1000,
+      "nlink": 1,
+      "kind": "file",
+      "relative": "openwrt.cpython-314.pyc"
+    },
+    {
+      "device": 2081,
+      "inode": 8287544,
+      "mode": 436,
+      "bytes": 19993,
+      "mtime_ns": 1791561903884925961,
+      "ctime_ns": 1792082760176620133,
+      "uid": 1000,
+      "gid": 1000,
+      "nlink": 1,
+      "kind": "file",
+      "relative": "base.cpython-314.pyc"
+    },
+    {
+      "device": 2081,
+      "inode": 8287547,
+      "mode": 436,
+      "bytes": 40379,
+      "mtime_ns": 1791561903927413945,
+      "ctime_ns": 1792082760187959897,
+      "uid": 1000,
+      "gid": 1000,
+      "nlink": 1,
+      "kind": "file",
+      "relative": "ubee_areas.cpython-314.pyc"
+    },
+    {
+      "device": 2081,
+      "inode": 8287543,
+      "mode": 436,
+      "bytes": 2685,
+      "mtime_ns": 1791561903866459522,
+      "ctime_ns": 1792082760174382273,
+      "uid": 1000,
+      "gid": 1000,
+      "nlink": 1,
+      "kind": "file",
+      "relative": "__init__.cpython-314.pyc"
+    }
+  ],
+  "errors": []
+}

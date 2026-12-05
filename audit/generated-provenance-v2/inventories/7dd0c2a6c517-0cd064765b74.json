@@ -1,0 +1,35 @@
+{
+  "source_id": "7dd0c2a6c517",
+  "source_root": "/mnt/wd500/home-offload/Documents/Codex/2026-10-09/task-6/router-integration",
+  "path": "/mnt/wd500/home-offload/Documents/Codex/2026-10-09/task-6/router-integration/__pycache__",
+  "relative": "__pycache__",
+  "signature": {
+    "device": 2081,
+    "inode": 8286246,
+    "mode": 509,
+    "bytes": 4096,
+    "mtime_ns": 1791561903823681436,
+    "ctime_ns": 1792082760006976398,
+    "uid": 1000,
+    "gid": 1000,
+    "nlink": 2,
+    "kind": "directory"
+  },
+  "directories": [],
+  "files": [
+    {
+      "device": 2081,
+      "inode": 8287349,
+      "mode": 436,
+      "bytes": 699,
+      "mtime_ns": 1791561903823681436,
+      "ctime_ns": 1792082760006753054,
+      "uid": 1000,
+      "gid": 1000,
+      "nlink": 1,
+      "kind": "file",
+      "relative": "conftest.cpython-314-pytest-9.1.1.pyc"
+    }
+  ],
+  "errors": []
+}
