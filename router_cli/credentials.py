@@ -144,10 +144,33 @@ def default_host() -> str:
     return next(iter(routers)) if len(routers) == 1 else ""
 
 
+def entry_is_for(found: Entry, driver: str) -> bool:
+    """Whether a file entry was saved for ``driver`` (an entry that names none is anyone's).
+
+    The file keeps ONE entry per host, so when the device behind an address changes (a
+    gateway swap) the entry still describes the old device: its user and password must not
+    be tried on the new one, where a few bad logins can lock the admin UI.
+    """
+    if not found.driver:
+        return True
+    from .drivers import ALIASES  # lazy: the drivers package imports the HTTP layer
+
+    def canonical(name: str) -> str:
+        return ALIASES.get(name.lower(), name.lower())
+
+    return canonical(found.driver) == canonical(driver)
+
+
 def password_for(host: str, driver: str, user: str) -> str | None:
-    """The file's password for this host (if the user matches), else the keyring's."""
+    """The file's password for this host (if it was saved for this driver and the user
+    matches), else the keyring's."""
     found = entry(host)
-    if found and found.password and (not user or not found.username or found.username == user):
+    if (
+        found
+        and found.password
+        and entry_is_for(found, driver)
+        and (not user or not found.username or found.username == user)
+    ):
         return found.password
     return keyring_get(key_for(driver, host, user))
 

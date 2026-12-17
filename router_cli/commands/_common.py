@@ -140,6 +140,8 @@ def resolve_driver_name(args: argparse.Namespace, base_url: str, transport: Http
 
 def resolve_user(args: argparse.Namespace, base_url: str, driver: str) -> str:
     saved = credentials.entry(base_url)
+    if saved and not credentials.entry_is_for(saved, driver):
+        saved = None  # saved for the device that used to be at this address
     return (
         getattr(args, "user", None)
         or os.environ.get("ROUTER_CLI_USER")
