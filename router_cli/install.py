@@ -29,7 +29,8 @@ name: router
 description: >-
   Inspect and manage the home router from the shell: connected devices, DHCP leases,
   static IP reservations, Wi-Fi, port forwarding, firewall, DOCSIS status, and a
-  device inventory with web-UI discovery. Ubee EVW32C cable gateways and OpenWrt.
+  device inventory with web-UI discovery. Ubee EVW32C cable gateways, OpenWrt, Xiaomi mesh
+  nodes and Huawei GPON ONT gateways (HG8145X6 and family, read-only).
   Every command has --json; every write has --dry-run.
 metadata:
   author: alex-mextner
@@ -50,7 +51,10 @@ router scan --all-online --json           # web UIs on the LAN: title, server, f
 router wifi --json                        # radios, SSIDs, channels (keys hidden)
 router port-forward list --json
 router settings                           # every settings area; `router settings show <area>`
-router doctor                             # what works and how to fix what doesn't
+router detect                             # which router/driver answers at the address (no login)
+router doctor                             # what works and how to fix what doesn't; says when
+                                          # the saved driver is not the box that answers (a
+                                          # swapped gateway) and when the gateway MAC changed
 ```
 
 ## Rules for agents
@@ -62,15 +66,19 @@ router doctor                             # what works and how to fix what doesn
   password in chat.
 - Never try to fetch logout/reboot/reset pages; the tool refuses them anyway. There is no
   factory reset.
+- A Huawei ONT locks its web UI after 3 bad logins, and a login logs the human's browser
+  out of the admin page. Never loop on a failing `router login`; if `router doctor` says the
+  saved driver belongs to the previous gateway, hand the user its `router login` command.
 - `--show-secrets` reveals Wi-Fi keys and passwords: only when the user asks for them.
 - Exit codes: 0 ok, 2 usage, 3 needs --yes, 4 unknown item, 5 not found, 6 unsupported
   by this router, 7 unreachable, 8 not logged in, 10 router answered nonsense.
 """
 
 SKILL_BLURB = (
-    "`router` — home router CLI (Ubee EVW32C, OpenWrt): `router devices --json`, "
-    "`router leases`, `router reserve <mac> <ip> --dry-run`, `router inventory list --json`, "
-    "`router scan --all-online --json`, `router wifi`, `router port-forward list`. "
+    "`router` — home router CLI (Ubee EVW32C, OpenWrt, Xiaomi, Huawei ONT): "
+    "`router devices --json`, `router leases`, `router reserve <mac> <ip> --dry-run`, "
+    "`router inventory list --json`, `router scan --all-online --json`, `router wifi`, "
+    "`router port-forward list`, `router doctor`. "
     "Writes: always `--dry-run` first; `--yes` only with the user's go-ahead."
 )
 

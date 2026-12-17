@@ -343,10 +343,19 @@ ends (see "It closes the door behind itself" above; `--keep-session` keeps it op
 Ubee the admin session is global, so while anything else is logged in, reads work without
 any stored credentials — and router-cli leaves that other session alone.
 
+`credentials.json` keeps ONE entry per host: driver, user and password. When the device
+behind an address changes — a gateway swap, say a Ubee replaced by an ISP's Huawei ONT — the
+entry still describes the old device. `router` never uses an entry's user or password for a
+different driver, and `router doctor` says so with the fix (`router login --driver <new
+driver> --host <host> --user <user>`), instead of failing with the old driver's HTTP 403.
+
 Routers with exotic logins (captchas, JavaScript-computed tokens) could be supported by
 capturing the session with a real browser (e.g. `agent-browser` or Chrome) — that would be the
-way to write such a driver. Neither supported family needs it: the Ubee is a plain form login,
-OpenWrt a JSON-RPC one.
+way to write such a driver. None of the supported families needs it: the Ubee is a plain form
+login, OpenWrt a JSON-RPC one, Xiaomi a hashed password and a token, and the Huawei ONT a
+one-time token plus a base64 password and a session cookie (firmware variants that encrypt
+the login, or ask for a verification code or the device serial number, are refused with that
+reason).
 
 ## Supported routers
 
@@ -355,18 +364,62 @@ OpenWrt a JSON-RPC one.
 | Ubee EVW32C-0N / EVW32C-0S (cable gateway, Broadcom firmware) | `ubee_evw32c` (alias `ubee`) | every page mapped; reads verified live; writes built from live forms, verified against captures |
 | OpenWrt with LuCI (rpcd `/ubus` JSON-RPC) | `openwrt` | status, devices, leases, reservations, port forwards, uci areas; verified against fixtures only |
 | Xiaomi / Redmi routers and mesh systems (LuCI JSON API; access-point mode too) | `miwifi` (alias `xiaomi`) | read-only: Wi-Fi clients, mesh node, band, signal, connected time, per-client traffic; verified on a 2-node Mesh System AX3000 NE (firmware 1.0.148) |
+| Huawei GPON ONT gateways: HG8145X6, HG8145V5, HG8245, EG8145 (EchoLife) | `huawei_hg8xxx` (aliases `huawei`, `hg8145`, `echolife`) | read-only: status, uptime, WAN, LAN/DHCP, Wi-Fi radios, GPON optics, connected devices, leases. Detection verified live on an HG8145X6-6Te (GET-only: its unauthenticated login page, whose own script defines the login flow implemented here); the login itself and the pages behind it are NOT verified on that firmware: they follow the flow and layout documented for the HG8145V5 |
 
 `router drivers` prints the full capability matrix; `router detect` identifies a host without
 logging in.
+
+### Huawei ONT gateways
+
+`router detect` recognises one from its unauthenticated login page (GET only): a login form
+with a `ProductName` of the HG8xxx / EG8xxx families (`HG8145X6-6Te`) or Huawei's own assets
+(`/Cuscss/login.css`, `x.X_HW_Token`). `router doctor` names it, says when the driver saved
+for the address is another one (typically `ubee_evw32c` after a gateway swap) and, for the
+default gateway, when its MAC is not the one the inventory recorded (`router discover`) or the
+driver that recognises it is not the one the last `router inventory update` polled — the
+router was replaced. It never runs the stale driver against the new box.
+
+```bash
+router login --driver huawei_hg8xxx --host 192.168.0.1 --user root   # asks for the password
+router status                          # model, firmware, uptime, WAN, GPON optics
+router devices ; router leases ; router dhcp ; router lan ; router wan ; router wifi
+router settings show optical
+```
+
+Read-only: nothing here writes (`reserve`, `reboot`, ... answer "unsupported", exit 6). Things to
+know before you run it against a box you depend on:
+
+- **A login ends any other session of that account.** Logging in from router-cli logs a
+  browser on the admin pages out. The driver closes the session it opened when the command
+  ends; a timer such as `router-inventory-update.timer` therefore logs in and out each run.
+- **The login locks after 3 bad attempts** (`errloginlockNum` on the login page). router-cli
+  tries once and never retries, and refuses to spend the last spare attempt (it says how many
+  bad attempts are on record); a login in a browser resets the counter. A locked login is not
+  even tried.
+- **User name and password** are the ones of the web UI (often `root` and a password printed
+  on the device label, but ISP firmware varies: pass `--user`). They go through getpass, never
+  argv.
+- **Not verified on an HG8145X6**: the login itself (its flow is read from the live login
+  page's own script, but no password was ever sent to that box) and every page behind it
+  (device info, WAN, LAN/DHCP, WLAN, optics, LAN users). Their paths and the
+  `new Thing("a", "b")` row layout follow what third-party tooling documents for the HG8145V5 /
+  HG8145X7; rows are matched by class or field name, a section that differs is listed under
+  `extra.unavailable` of `router status`, and a page that is not the documented one is a
+  diagnosed error (exit 10), not a traceback.
+- Some firmware binds the login token to one TCP connection; `router` opens one per request, so
+  such a login is reported as rejected. Firmware that serves its login page only over TLS on
+  another port (HG8145X7 style) is not recognised.
 
 ### Adding a router
 
 A driver is one module in `router_cli/drivers/` that subclasses `BaseDriver`, declares its
 `capabilities`, and fills in the normalized models (`Device`, `Lease`, `Reservation`,
 `Status`, ...). Writes return a `WritePlan` — the exact requests — never send anything
-themselves. Register it in `drivers/__init__.py`, add a GET-only `probe()` so `router detect`
-recognises it, and add synthetic page fixtures plus tests. See `AGENTS.md` for the module map
-and the Ubee driver as the reference implementation (its whole UI is data in
+themselves. Register it in `drivers/__init__.py` (the registry's order is the detection
+precedence: put a loose probe last), add a GET-only `probe()` so `router detect` recognises it,
+and add synthetic page fixtures plus tests. A firmware that keeps its session in a cookie sets
+`HttpTransport.cookies` (the Huawei driver shows how). See `AGENTS.md` for the module map and
+the Ubee driver as the reference implementation (its whole UI is data in
 `drivers/ubee_areas.py`).
 
 ## Exit codes
