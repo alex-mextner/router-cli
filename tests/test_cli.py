@@ -50,8 +50,9 @@ def test_every_command_has_help(capsys: pytest.CaptureFixture[str]) -> None:
 def test_drivers_json(capsys: pytest.CaptureFixture[str]) -> None:
     code, out = run(capsys, "drivers", "--json")
     data = json.loads(out)
-    assert code == 0 and set(data) == {"ubee_evw32c", "openwrt", "miwifi"}
+    assert code == 0 and set(data) == {"ubee_evw32c", "openwrt", "miwifi", "huawei_hg8xxx"}
     assert "ubee" in data["ubee_evw32c"]["aliases"]
+    assert "huawei" in data["huawei_hg8xxx"]["aliases"]
 
 
 def test_reserve_dry_run_json(fake_router: UbeeFake, capsys: pytest.CaptureFixture[str]) -> None:
