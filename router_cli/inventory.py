@@ -230,6 +230,33 @@ class DiscoveryResult:
     went_offline: list[str]
 
 
+@dataclass(frozen=True)
+class GatewaySighting:
+    """A MAC that ``router discover`` flagged as the default gateway."""
+
+    mac: str
+    vendor: str | None  # the OUI vendor of the MAC
+    last_seen: str  # ISO time of the last sweep that saw it as the gateway
+
+
+@dataclass(frozen=True)
+class GatewayChange:
+    """The default gateway is not the box the inventory knew: it was swapped."""
+
+    mac: str  # the gateway's MAC now
+    vendor: str | None
+    previous: GatewaySighting  # the gateway it replaced
+    recorded: bool  # a discover run has already seen ``mac`` as the gateway
+
+
+def _same_box(a: str, b: str, span: int = 16) -> bool:
+    """One gateway's interfaces and radios: the same first five octets, last octets within
+    ``span`` (the rule of ``commands.discover._near``, which sits above this module)."""
+    if a == b:
+        return True
+    return a[:14] == b[:14] and abs(int(a[15:], 16) - int(b[15:], 16)) <= span
+
+
 def _driver_vendor(driver: str | None) -> str | None:
     if not driver:
         return None
@@ -746,6 +773,42 @@ class Inventory:
                 }
             )
         return out
+
+    def gateway_history(self) -> list[GatewaySighting]:
+        """Every MAC a discover run ever flagged as the default gateway, newest first. A
+        replaced gateway stays listed with the time of the last sweep that saw it."""
+        out: list[GatewaySighting] = []
+        for r in self.db.execute(
+            "SELECT x.mac, x.value, x.updated_at, d.vendor FROM discovery x "
+            "LEFT JOIN devices d ON d.mac = x.mac WHERE x.source = 'net' "
+            "ORDER BY x.updated_at DESC, x.mac"
+        ):
+            try:
+                value = json.loads(r["value"] or "{}")
+            except ValueError:
+                continue
+            if value.get("gateway"):
+                mac = str(r["mac"])
+                vendor = r["vendor"] or oui.vendor(mac)
+                out.append(GatewaySighting(mac, vendor, str(r["updated_at"] or "")))
+        return out
+
+    def gateway_change(self, mac: str | None) -> GatewayChange | None:
+        """Compare the default gateway's MAC now (from the ARP table) with the history.
+
+        None: there is nothing to compare, or it is the same box (also under another of its
+        interface MACs). Otherwise the gateway was swapped: ``recorded`` tells whether a
+        discover run has seen the new box as the gateway yet, ``previous`` is the one it
+        replaced as of its last sweep. Read-only."""
+        history = self.gateway_history()
+        if not mac or not history:
+            return None
+        now = normalize_mac(mac)
+        vendor = oui.vendor(now)
+        if not _same_box(now, history[0].mac):
+            return GatewayChange(now, vendor, history[0], recorded=False)
+        older = next((g for g in history[1:] if not _same_box(now, g.mac)), None)
+        return GatewayChange(now, vendor, older, recorded=True) if older else None
 
     def protected_ips(self) -> set[str]:
         """Addresses no scan / probe may touch: the gateway and its other interfaces."""
