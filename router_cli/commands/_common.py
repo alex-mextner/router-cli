@@ -126,13 +126,25 @@ def resolve_host(args: argparse.Namespace) -> str:
     return normalize_base(host)
 
 
-def resolve_driver_name(args: argparse.Namespace, base_url: str, transport: HttpTransport) -> str:
-    explicit = getattr(args, "driver", None) or os.environ.get("ROUTER_CLI_DRIVER")
+def configured_driver(args: argparse.Namespace, base_url: str) -> tuple[str, str] | None:
+    """(driver, where it was set) from ``--driver``, ``ROUTER_CLI_DRIVER`` or the entry saved
+    for this host in credentials.json; None when nothing names one."""
+    explicit = getattr(args, "driver", None)
     if explicit:
-        return drivers.get(explicit).name
+        return drivers.get(explicit).name, "--driver"
+    from_env = os.environ.get("ROUTER_CLI_DRIVER")
+    if from_env:
+        return drivers.get(from_env).name, "ROUTER_CLI_DRIVER"
     saved = credentials.entry(base_url)
     if saved and saved.driver:
-        return drivers.get(saved.driver).name
+        return drivers.get(saved.driver).name, "credentials.json"
+    return None
+
+
+def resolve_driver_name(args: argparse.Namespace, base_url: str, transport: HttpTransport) -> str:
+    configured = configured_driver(args, base_url)
+    if configured:
+        return configured[0]
     found = drivers.detect(transport)
     if found is None:
         raise UsageError(
