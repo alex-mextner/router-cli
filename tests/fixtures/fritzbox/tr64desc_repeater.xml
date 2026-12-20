@@ -1,0 +1,54 @@
+<?xml version="1.0"?>
+<!-- Synthetic and hand-written: no repeater was available, so which services and device
+     type a real one lists is a guess. -->
+<root xmlns="urn:dslforum-org:device-1-0">
+  <specVersion><major>1</major><minor>0</minor></specVersion>
+  <device>
+    <deviceType>urn:dslforum-org:device:WLANAccessPoint:1</deviceType>
+    <friendlyName>FRITZ!Repeater 6000</friendlyName>
+    <manufacturer>AVM Berlin</manufacturer>
+    <modelName>FRITZ!Repeater 6000</modelName>
+    <modelNumber>avm</modelNumber>
+    <serialNumber>020000000001</serialNumber>
+    <UDN>uuid:00000000-0000-0000-0000-020000000001</UDN>
+    <serviceList>
+      <service>
+        <serviceType>urn:dslforum-org:service:DeviceInfo:1</serviceType>
+        <serviceId>urn:DeviceInfo-com:serviceId:DeviceInfo1</serviceId>
+        <controlURL>/upnp/control/deviceinfo</controlURL>
+        <eventSubURL>/upnp/control/deviceinfo</eventSubURL>
+        <SCPDURL>/deviceinfoSCPD.xml</SCPDURL>
+      </service>
+      <service>
+        <serviceType>urn:dslforum-org:service:DeviceConfig:1</serviceType>
+        <serviceId>urn:DeviceConfig-com:serviceId:DeviceConfig1</serviceId>
+        <controlURL>/upnp/control/deviceconfig</controlURL>
+        <eventSubURL>/upnp/control/deviceconfig</eventSubURL>
+        <SCPDURL>/deviceconfigSCPD.xml</SCPDURL>
+      </service>
+    </serviceList>
+    <deviceList>
+      <device>
+        <deviceType>urn:dslforum-org:device:LANDevice:1</deviceType>
+        <friendlyName>LANDevice - FRITZ!Repeater 6000</friendlyName>
+        <modelName>LANDevice - FRITZ!Repeater 6000</modelName>
+        <serialNumber>020000000099</serialNumber>
+        <serviceList>
+          <service>
+            <serviceType>urn:dslforum-org:service:WLANConfiguration:1</serviceType>
+            <controlURL>/upnp/control/wlanconfig1</controlURL>
+          </service>
+          <service>
+            <serviceType>urn:dslforum-org:service:WLANConfiguration:2</serviceType>
+            <controlURL>/upnp/control/wlanconfig2</controlURL>
+          </service>
+          <service>
+            <serviceType>urn:dslforum-org:service:Hosts:1</serviceType>
+            <controlURL>/upnp/control/hosts</controlURL>
+          </service>
+        </serviceList>
+      </device>
+    </deviceList>
+    <presentationURL>http://192.168.0.1</presentationURL>
+  </device>
+</root>

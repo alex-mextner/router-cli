@@ -50,10 +50,22 @@ the flow comes from the login page. router-cli therefore:
 * sends one login and never retries it;
 * refuses, before any password is sent (and before `router login` prompts for one), a login
   page that reports a lock (7, 11), a CAPTCHA (10), another signed-in admin (9), two or more bad
-  attempts on record (the CAPTCHA threshold) or the "one more failure locks it" warning. Log in
+  attempts on record (the CAPTCHA threshold) or the "one more failure locks it" warning, in any
+  spelling (`1`, `true`; a value that is not a flag, an explicit `null` included, is an unreadable state,
+  also refused; an absent field means no warning). Log in
   once in a browser to reset the counter;
+* reads the flow from the page on every login and refuses the legacy base64 flow when this
+  driver instance already saw the nonce-based one (`router login`: its preflight, then the login;
+  a replacement login). It does not carry what the detection probe or an earlier command saw: the
+  flow is not stored with the login, so a first contact with a legacy page is trusted;
 * does not send a password the router rejected a second time in the same run (a later read
   fails with "not logging in again");
+* replaces a session the router ended with ONE new login per run, not one per read (also when
+  the loss is the first real read after a login): a second lost session is reported;
+* signs out a session whose verification read failed (it never counts as logged in);
+* signs out a session a failed login may have opened: the one its cookie names, or the whole
+  `asus_token` an answer carried when it was cut short (a token cut inside is unusable and the
+  router times that session out itself);
 * proves a new session with one harmless read (`uptime()`) before `router login` stores it, so a
   token the client cannot send back is not saved as a working login;
 * signs out of the session it opened (`GET /Logout.asp`) and leaves another client's alone.
@@ -77,8 +89,12 @@ BSSID, for the identity layer. The firmware prints special bytes in nvram string
 with no semicolon (`<` is `&#60`, `'` is `&#39`, UTF-8 bytes one escape each), and a digit may
 follow; the driver decodes them byte by byte (two digits for 32-99, three for 100-255).
 
-Reservations are listed as inactive while manual assignment is off. The leases list has no expiry: no public client documents a hook for the dnsmasq lease file, so
-dynamic entries are the online clients whose `ipMethod` is `DHCP`.
+Reservations are listed as inactive while manual assignment is off (`dhcp_static_x` is 0). A
+value that is neither 0 nor 1 is unknown, not "off": `router leases` then fails saying so (a
+lease cannot be called active or inactive; `reservations()`, which `inventory update` and the
+read-back of `reserve` use, still reads the list). The leases list has no expiry:
+no public client documents a hook for the dnsmasq lease file, so dynamic entries are the online
+clients whose `ipMethod` is `DHCP`.
 
 ## Writes: static DHCP only
 
@@ -99,10 +115,17 @@ restart_dnsmasq`. A page without that form means no write.
   for another MAC; the MAC is not all zeros.
 * `unreserve` leaves "manual assignment" as it was; `reserve` switches it on.
 * An apply form that carries `dhcp_hostnames` (older Merlin, names kept apart) is not rewritten.
-* Just before the apply the list is read again; if it changed since the plan (another admin, SSH)
-  the command stops instead of overwriting it. After the apply the answer is checked (a login page
-  or an error status raises) and the list (MAC, IP, DNS, name) and the enable flag are read back and compared. Password controls
-  of the live form are masked in `--dry-run` output.
+* The filled form must carry `dhcp_staticlist`, `dhcp_static_x`, `action_script` and `action_wait`
+  exactly once with the planned value; a page that renders one of them disabled is not rewritten.
+* Just before the apply the list, the form and the router's LAN address and mask are read again;
+  the refilled form must submit exactly the fields the plan submits, in order. If anything
+  changed since the plan (another admin, SSH, a new subnet, a control now rendered disabled) the
+  command stops instead of overwriting it. After the apply the answer is checked (a login page or an error status raises)
+  and the list (MAC, IP, DNS; and the name, except that the name of the row the command changed
+  is not promised on older firmware, which keeps names apart in `dhcp_hostnames`) and the enable
+  flag are read back and compared; a read-back
+  with a row that does not parse is not an applied change. Password controls of the live form
+  are masked in `--dry-run` output.
 * `reserve --name` is also kept as an inventory alias.
 * dnsmasq restarts, so DHCP/DNS pause for a few seconds. The plan is marked **unverified**.
 
@@ -114,7 +137,8 @@ Nothing else is written: no Wi-Fi, firewall, port-forward, password or reboot su
 * AiMesh topology; mesh nodes show up as ordinary clients.
 * Dual WAN: only `wan0` is read.
 * Two writers at the very same moment: the unchanged-list check and the apply are two requests,
-  so a change made between them is still overwritten.
+  so a change made between them is still overwritten. (The form page is fetched before the list,
+  so a row added while the page loads is part of the plan.)
 * HTTPS on port 8443 or a custom port: use `--host https://<ip>:8443`.
 
 ## Sources

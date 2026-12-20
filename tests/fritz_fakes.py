@@ -51,12 +51,16 @@ class FritzFake:
         tr064: bool = True,
         boxinfo: bool = True,
         description: str | None = None,
+        boxinfo_text: str | None = None,
+        web_port_down: bool = False,
     ) -> None:
         self.base_url = BASE
         self.user, self.password = user, password
         self.protected = protected
         self.tr064 = tr064
         self.boxinfo = boxinfo
+        self.web_port_down = web_port_down
+        self.boxinfo_text = boxinfo_text or (FRITZ / "jason_boxinfo.xml").read_text()
         self.nonce_counter = 0
         self.nonce = ""
         self.gets: list[str] = []
@@ -80,9 +84,11 @@ class FritzFake:
         check_path(path)
         self.gets.append(path)
         if path == "/jason_boxinfo.xml":
+            if self.web_port_down:
+                raise NetworkError(what=f"could not reach {BASE}", why="connection refused", how="")
             if not self.boxinfo:
                 raise RouterError(what="GET /jason_boxinfo.xml answered HTTP 404", why="", how="")
-            return (FRITZ / "jason_boxinfo.xml").read_text()
+            return self.boxinfo_text
         if path == ":49000/tr64desc.xml":
             if not self.tr064:
                 raise NetworkError(what=f"could not reach {BASE}", why="connection refused", how="")

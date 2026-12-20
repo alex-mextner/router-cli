@@ -21,7 +21,10 @@ from router_cli import drivers
 from router_cli._errors import NetworkError, NotLoggedInError, RouterError, UsageError
 from router_cli.commands import _common
 from router_cli.drivers import asuswrt as A
-from router_cli.drivers.asuswrt import AsusWRT, parse_login_page, parse_static_list
+from router_cli.drivers.asuswrt import AsusWRT
+from router_cli.drivers.asuswrt_dhcp import parse_static_list
+from router_cli.drivers.asuswrt_login import parse_login_page
+from router_cli.drivers.asuswrt_values import decode
 from router_cli.drivers.base import Capability, execute
 from router_cli.http import HttpRequest, render_requests
 
@@ -847,13 +850,13 @@ def test_a_client_address_that_is_not_an_ip_is_not_kept() -> None:
 
 def test_the_firmwares_byte_escapes_are_decoded_one_by_one() -> None:
     # ' is &#39 and the digit after it is a digit; UTF-8 bytes come one escape each
-    assert A._decode("Joe&#392G") == "Joe'2G"
-    assert A._decode("Caf&#195&#169") == "Café"
-    assert A._decode("&#6002:00&#62192.168.0.1") == "<02:00>192.168.0.1"
-    assert A._decode("a&#38&#60b") == "a&<b"
+    assert decode("Joe&#392G") == "Joe'2G"
+    assert decode("Caf&#195&#169") == "Café"
+    assert decode("&#6002:00&#62192.168.0.1") == "<02:00>192.168.0.1"
+    assert decode("a&#38&#60b") == "a&<b"
     # named entities are not the firmware's encoding: a literal "&amp" is sent as "&#38amp"
-    assert A._decode("plain &amp; named") == "plain &amp; named"
-    assert A._decode("Tom&#38ampJerry") == "Tom&ampJerry"
+    assert decode("plain &amp; named") == "plain &amp; named"
+    assert decode("Tom&#38ampJerry") == "Tom&ampJerry"
 
 
 def test_a_comment_naming_the_other_flow_does_not_choose_it() -> None:

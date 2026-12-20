@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<j:BoxInfo xmlns:j="http://jason.avm.de/updatecheck/">
+<j:Name>FRITZ!Repeater 6000</j:Name>
+<j:HW>226</j:HW>
+<j:Version>154.07.57</j:Version>
+<j:Revision>99999</j:Revision>
+<j:Serial>020000000001</j:Serial>
+<j:OEM>avm</j:OEM>
+<j:Lang>de</j:Lang>
+<j:Annex>B</j:Annex>
+<j:Lab></j:Lab>
+<j:Country>049</j:Country>
+<j:Flag>crashreport</j:Flag>
+<j:UpdateConfig>2</j:UpdateConfig>
+</j:BoxInfo>
