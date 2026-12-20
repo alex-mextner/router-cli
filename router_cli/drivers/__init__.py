@@ -11,6 +11,7 @@ from __future__ import annotations
 from .._errors import NetworkError, RouterCliError, unknown_item
 from ..http import HttpRequest, Transport
 from .base import BaseDriver, Capability
+from .fritzbox import FritzBox
 from .huawei_hg8xxx import HuaweiHG8xxx
 from .miwifi import MiWiFi
 from .openwrt import OpenWrt
@@ -23,6 +24,8 @@ DRIVERS: dict[str, type[BaseDriver]] = {
     # before OpenWrt, whose probe is a loose LuCI match on "/": the Huawei login page is not
     # LuCI, and its probe wants the ONT login form plus a Huawei ProductName or its assets
     HuaweiHG8xxx.name: HuaweiHG8xxx,
+    # before OpenWrt too: its probe is one specific document, /jason_boxinfo.xml (FRITZ!OS only)
+    FritzBox.name: FritzBox,
     OpenWrt.name: OpenWrt,
 }
 
@@ -41,6 +44,10 @@ ALIASES: dict[str, str] = {
     "hg8145v5": "huawei_hg8xxx",
     "hg8245": "huawei_hg8xxx",
     "echolife": "huawei_hg8xxx",
+    "fritz": "fritzbox",
+    "fritz-box": "fritzbox",
+    "fritz!box": "fritzbox",
+    "avm": "fritzbox",
 }
 
 
