@@ -1,0 +1,89 @@
+{
+  "services": {
+    "DeviceInfo:1": {
+      "GetInfo": {
+        "NewManufacturerName": "AVM",
+        "NewModelName": "FRITZ!Box 7590",
+        "NewSoftwareVersion": "154.07.57",
+        "NewHardwareVersion": "FRITZ!Box 7590",
+        "NewSerialNumber": "020000000001",
+        "NewUpTime": "93784",
+        "NewDeviceLog": ""
+      }
+    },
+    "Hosts:1": {
+      "GetHostNumberOfEntries": {"NewHostNumberOfEntries": "4"},
+      "GetGenericHostEntry": [
+        {"NewMACAddress": "02:00:00:00:10:01", "NewIPAddress": "192.168.0.20",
+         "NewAddressSource": "DHCP", "NewLeaseTimeRemaining": "86000",
+         "NewInterfaceType": "802.11", "NewActive": "1", "NewHostName": "laptop"},
+        {"NewMACAddress": "02:00:00:00:10:02", "NewIPAddress": "192.168.0.21",
+         "NewAddressSource": "Static", "NewLeaseTimeRemaining": "0",
+         "NewInterfaceType": "Ethernet", "NewActive": "1", "NewHostName": "nas"},
+        {"NewMACAddress": "02:00:00:00:10:03", "NewIPAddress": "192.168.0.22",
+         "NewAddressSource": "DHCP", "NewLeaseTimeRemaining": "0",
+         "NewInterfaceType": "802.11", "NewActive": "0", "NewHostName": "phone"},
+        {"NewMACAddress": "02:00:00:00:10:04", "NewIPAddress": "",
+         "NewAddressSource": "", "NewLeaseTimeRemaining": "0",
+         "NewInterfaceType": "Ethernet", "NewActive": "0", "NewHostName": "printer"}
+      ]
+    },
+    "LANHostConfigManagement:1": {
+      "GetInfo": {
+        "NewDHCPServerConfigurable": "1",
+        "NewDHCPRelay": "0",
+        "NewMinAddress": "192.168.0.20",
+        "NewMaxAddress": "192.168.0.200",
+        "NewReservedAddresses": "192.168.0.21,192.168.0.22",
+        "NewDHCPServerEnable": "1",
+        "NewDNSServers": "192.168.0.1",
+        "NewDomainName": "fritz.box",
+        "NewIPRouters": "192.168.0.1",
+        "NewSubnetMask": "255.255.255.0"
+      }
+    },
+    "WANIPConnection:1": {
+      "GetInfo": {
+        "NewEnable": "1",
+        "NewConnectionStatus": "Connected",
+        "NewConnectionType": "IP_Routed",
+        "NewName": "Internet",
+        "NewUptime": "5000",
+        "NewExternalIPAddress": "198.51.100.7",
+        "NewDNSServers": "198.51.100.53,198.51.100.54",
+        "NewMACAddress": "02:00:00:00:00:01"
+      }
+    },
+    "WLANConfiguration:1": {
+      "GetInfo": {
+        "NewEnable": "1", "NewStatus": "Up", "NewChannel": "6", "NewSSID": "testnet-2g",
+        "NewBeaconType": "11i", "NewStandard": "ax", "NewBSSID": "02:00:00:00:00:02",
+        "NewX_AVM-DE_FrequencyBand": "2400"
+      },
+      "GetTotalAssociations": {"NewTotalAssociations": "1"},
+      "GetGenericAssociatedDeviceInfo": [
+        {"NewAssociatedDeviceMACAddress": "02:00:00:00:10:01",
+         "NewAssociatedDeviceIPAddress": "192.168.0.20", "NewAssociatedDeviceAuthState": "1",
+         "NewX_AVM-DE_Speed": "144", "NewX_AVM-DE_SignalStrength": "80"}
+      ]
+    },
+    "WLANConfiguration:2": {
+      "GetInfo": {
+        "NewEnable": "1", "NewStatus": "Up", "NewChannel": "0", "NewSSID": "testnet-5g",
+        "NewBeaconType": "11iandWPA3", "NewStandard": "ax", "NewBSSID": "02:00:00:00:00:03",
+        "NewX_AVM-DE_FrequencyBand": "5000"
+      },
+      "GetTotalAssociations": {"NewTotalAssociations": "0"},
+      "GetGenericAssociatedDeviceInfo": []
+    },
+    "WLANConfiguration:3": {
+      "GetInfo": {
+        "NewEnable": "0", "NewStatus": "Disabled", "NewChannel": "6", "NewSSID": "testnet-guest",
+        "NewBeaconType": "11i", "NewStandard": "n", "NewBSSID": "02:00:00:00:00:04",
+        "NewX_AVM-DE_FrequencyBand": "2400"
+      },
+      "GetTotalAssociations": {"NewTotalAssociations": "0"},
+      "GetGenericAssociatedDeviceInfo": []
+    }
+  }
+}

@@ -12,6 +12,7 @@ from .._errors import NetworkError, RouterCliError, unknown_item
 from ..http import HttpRequest, Transport
 from .asuswrt import AsusWRT
 from .base import BaseDriver, Capability
+from .fritzbox import FritzBox
 from .huawei_hg8xxx import HuaweiHG8xxx
 from .mikrotik import MikroTik
 from .keenetic import Keenetic
@@ -38,6 +39,8 @@ DRIVERS: dict[str, type[BaseDriver]] = {
     # before OpenWrt too: its probe wants the ASUSWRT login form's own field names, which no
     # LuCI or other vendor page carries
     AsusWRT.name: AsusWRT,
+    # before OpenWrt too: its probe is one specific document, /jason_boxinfo.xml (FRITZ!OS only)
+    FritzBox.name: FritzBox,
     OpenWrt.name: OpenWrt,
 }
 
@@ -69,6 +72,10 @@ ALIASES: dict[str, str] = {
     "asus": "asuswrt",
     "merlin": "asuswrt",
     "asuswrt-merlin": "asuswrt",
+    "fritz": "fritzbox",
+    "fritz-box": "fritzbox",
+    "fritz!box": "fritzbox",
+    "avm": "fritzbox",
 }
 
 
