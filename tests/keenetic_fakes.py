@@ -39,6 +39,21 @@ def error(status: int, headers: tuple[tuple[str, str], ...] = ()) -> HttpStatusE
     return HttpStatusError(what=f"HTTP {status}", why="", how="", status=status, headers=headers)
 
 
+class FixedAuth:
+    """A host whose ``/auth`` answers one fixed 401 (the headers are the test's), reads nothing."""
+
+    base_url = BASE
+
+    def __init__(self, headers: tuple[tuple[str, str], ...]) -> None:
+        self.headers = headers
+
+    def get(self, path: str) -> str:
+        raise error(401, self.headers)
+
+    def send(self, request: HttpRequest) -> str:
+        raise AssertionError("nothing may be sent")
+
+
 class KeeneticFake:
     def __init__(
         self,
@@ -67,6 +82,9 @@ class KeeneticFake:
         self.names: dict[str, str] = {}  # `known host` names the router was given
         self.login_exception: Exception | None = None
         self.static: list[dict[str, str]] = json.loads(fixture("dhcp_host.json"))
+        # how this router shows an EMPTY binding table: None = `[]`, an int = that HTTP status,
+        # a string = that body (the real firmware's answer is not known)
+        self.empty_answer: int | str | None = None
         self.write_answer = '{"status":[{"status":"message","message":"saving (http/rci)."}]}'
 
     def expire(self) -> None:
@@ -101,13 +119,20 @@ class KeeneticFake:
         if path in self.overrides:
             return self.overrides[path]
         if path == "/rci/ip/dhcp/host":
-            return json.dumps(self.static)
+            return self._static_table()
         if path == "/rci/show/ip/hotspot" and self.names:
             data = json.loads(fixture(READS[path]))
             for row in data["host"]:
                 row["name"] = self.names.get(row["mac"], row.get("name", ""))
             return json.dumps(data)
         return fixture(READS[path])
+
+    def _static_table(self) -> str:
+        if not self.static and self.empty_answer is not None:
+            if isinstance(self.empty_answer, int):
+                raise error(self.empty_answer)
+            return self.empty_answer
+        return json.dumps(self.static)
 
     def send(self, request: HttpRequest) -> str:
         self.sent.append(request)
