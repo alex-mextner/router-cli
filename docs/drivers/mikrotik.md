@@ -43,6 +43,9 @@ succeeded on, under the router's MAC: later commands (bare `router status`, `dia
 address change too) use that endpoint and refuse to fall back to plain HTTP. A redirect to another
 origin, or from HTTPS back to HTTP, is followed without the Authorization header, and a redirect
 chain that leaves the router's host and then switches to HTTPS is refused rather than replayed.
+A login that is already stored over plain HTTP is not re-recorded by a plain `router login`: switch
+it to HTTPS with `router login --refresh --host https://...`. `router diagnose` identifies the box
+by its WebFig landing page, so it needs `index-secure=yes` (the default) to be reachable.
 
 ## Detection
 
