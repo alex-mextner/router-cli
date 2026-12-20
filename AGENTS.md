@@ -120,6 +120,12 @@ fully typed (mypy strict), zero third-party runtime dependencies.
   login succeeded on (`Entry.base_for(ip)`); `routers.Target.base` and every command use it, and a
   router pinned to https that does not answer is refused (`_common._pinned_refusal`), never
   retried over http. An explicit `--host http://...` on the command line is the user's choice.
+- **A stored password is sent only to a box detection names as its driver.** `_common.open_driver`
+  (every command that logs in), `diagnose` and the Xiaomi mesh collection call
+  `_common.require_detected` first: GET-only `drivers.detect` must name the stored driver (a
+  driver's own `probe` is not enough: OpenWrt's is a loose LuCI match a same-MAC firmware swap
+  still satisfies). A session renewal (a second login request in one command) asks the LAN which
+  MAC answers at the address again and refuses anything that is not one of the router's.
 - **Router arguments are selectors.** `--router` / the positional router of `login`, `status`,
   `devices`, `uptime`, `doctor`, `forget`: IP, MAC, name, driver, model; ambiguity is an error
   that lists the candidates, `--all` runs on every stored router.

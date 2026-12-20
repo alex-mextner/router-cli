@@ -110,6 +110,56 @@ def test_polls_merge(inv: Inventory) -> None:
     json.dumps(devices)  # the contract is plain JSON
 
 
+def test_a_poll_that_read_nothing_does_not_erase_what_the_inventory_knows(inv: Inventory) -> None:
+    """An empty client table and an empty reservation table from the same poll is a router
+    that said nothing (a 404 read as "none", a timed-out page): the clients stay online and
+    the reservations stay, when no sweep is fresh to say who is online."""
+    mac = "02:00:00:00:00:01"
+    inv.record_poll(
+        INFO,
+        [Device(mac=mac, ip="192.168.0.20")],
+        [Reservation(mac, "192.168.0.20")],
+        at="2026-01-01T00:00:00+00:00",
+    )
+    blank = inv.record_poll(INFO, [], [], at="2026-01-01T00:05:00+00:00")
+    (row,) = inv.devices("all")
+    assert blank.went_offline == [] and row["online"] is True
+    assert row["reserved_ip"] == "192.168.0.20"
+    assert inv.poll_count() == 2  # the poll itself is still recorded
+
+
+def test_a_router_that_answered_and_has_no_reservations_clears_them(inv: Inventory) -> None:
+    mac = "02:00:00:00:00:01"
+    other = "02:00:00:00:00:02"
+    inv.record_poll(
+        INFO,
+        [Device(mac=mac, ip="192.168.0.20"), Device(mac=other, ip="192.168.0.21")],
+        [Reservation(mac, "192.168.0.20")],
+        at="2026-01-01T00:00:00+00:00",
+    )
+    inv.record_poll(
+        INFO, [Device(mac=other, ip="192.168.0.21")], [], at="2026-01-01T00:05:00+00:00"
+    )
+    by_mac = {d["mac"]: d for d in inv.devices("all")}
+    assert by_mac[mac]["reserved_ip"] is None  # the table was readable and empty
+    assert by_mac[mac]["online"] is False and by_mac[other]["online"] is True
+
+
+def test_a_failed_reservation_read_keeps_the_reservations(inv: Inventory) -> None:
+    mac = "02:00:00:00:00:01"
+    inv.record_poll(
+        INFO,
+        [Device(mac=mac, ip="192.168.0.20")],
+        [Reservation(mac, "192.168.0.20")],
+        at="2026-01-01T00:00:00+00:00",
+    )
+    inv.record_poll(
+        INFO, [Device(mac=mac, ip="192.168.0.20")], None, at="2026-01-01T00:05:00+00:00"
+    )
+    (row,) = inv.devices("all")
+    assert row["reserved_ip"] == "192.168.0.20"
+
+
 def test_filters(inv: Inventory) -> None:
     now = datetime(2026, 1, 10, tzinfo=UTC)
     inv.record_poll(

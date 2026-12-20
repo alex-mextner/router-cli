@@ -182,3 +182,35 @@ def test_login_failures() -> None:
 
 def test_fixture_file_exists() -> None:
     assert Path(FIXTURES / "openwrt" / "ubus.json").is_file()
+
+
+def test_info_reports_the_lan_bridge_mac_then_the_radios_and_never_the_wan_port() -> None:
+    fake = UbusFake(
+        {
+            **handlers(),
+            ("network.interface", "dump"): lambda a: {
+                "interface": [
+                    {"interface": "wan", "l3_device": "eth1", "ipv4-address": []},
+                    {"interface": "lan", "l3_device": "br-lan", "ipv4-address": []},
+                ]
+            },
+            ("network.device", "status"): lambda a: {
+                "br-lan": {"macaddr": "02:00:00:00:0a:01"},
+                "eth1": {"macaddr": "02:00:00:00:0a:09"},
+            }.get(a["name"], {}),
+            ("iwinfo", "devices"): lambda a: {"devices": ["phy0-ap0", "phy1-ap0"]},
+            ("iwinfo", "info"): lambda a: {
+                "phy0-ap0": {"bssid": "02:00:00:00:0A:02"},
+                "phy1-ap0": {"bssid": "02:00:00:00:0a:01"},  # the same as the bridge: once
+            }[a["device"]],
+        }
+    )
+    info = OpenWrt(fake, creds("root")).info()
+    assert info.macs == ["02:00:00:00:0a:01", "02:00:00:00:0a:02"]
+    assert not any(a.get("name") == "eth1" for _o, _m, a in fake.calls)  # the WAN port is not asked
+
+
+def test_info_without_network_device_or_iwinfo_has_no_macs_but_still_works() -> None:
+    fake = UbusFake({("system", "board"): lambda a: DATA["board"]})  # every other call: not found
+    info = OpenWrt(fake, creds("root")).info()
+    assert info.macs == [] and info.model == DATA["board"]["model"]

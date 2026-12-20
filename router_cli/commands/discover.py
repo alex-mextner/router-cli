@@ -31,7 +31,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -239,6 +239,7 @@ def _collect_miwifi(
         transport = HttpTransport(base, timeout=timeout, host_header=host_header)
         driver = MiWiFi(transport, creds)
         try:
+            C.require_detected("miwifi", label, transport)  # the password goes to a Xiaomi only
             view = driver.clients()
             if key is not None and fallback is None:
                 fallback = creds()
@@ -343,6 +344,20 @@ def _near(mac_a: str, mac_b: str, span: int = 16) -> bool:
     return abs(int(mac_a[15:], 16) - int(mac_b[15:], 16)) <= span
 
 
+def _gateway_interfaces(neigh: Mapping[str, sweep.Neighbor], gw_mac: str | None) -> dict[str, str]:
+    """{ip: mac} of the gateway's other interfaces in the neighbour table: a MAC numbered next to
+    its LAN MAC, or one the router reported of itself at login (its stored entry; credentials.json
+    is read, nothing is sent). Discovery never probes these."""
+    if not gw_mac:
+        return {}
+    own = routers.stored_macs(gw_mac)
+    return {
+        ip: n.mac
+        for ip, n in neigh.items()
+        if n.mac and n.mac != gw_mac and (_near(n.mac, gw_mac) or n.mac in own)
+    }
+
+
 def _wifi_via(bssid: str, nodes: dict[str, str]) -> tuple[str | None, str | None]:
     """The mesh node (mac, name) a BSSID belongs to: radios sit next to the LAN MAC."""
     for mac, name in nodes.items():
@@ -395,11 +410,7 @@ def discover(args: Any) -> dict[str, Any]:
     neigh = sweep.neighbors(net.iface)
     first_macs = {ip: n.mac for ip, n in neigh.items() if n.mac}
     gw_mac = neigh[net.gateway].mac if net.gateway in neigh else None
-    gateway_ifaces = {
-        ip: n.mac
-        for ip, n in neigh.items()
-        if n.mac and gw_mac and n.mac != gw_mac and _near(n.mac, gw_mac)
-    }
+    gateway_ifaces = _gateway_interfaces(neigh, gw_mac)
     protected |= set(gateway_ifaces)
     candidates = sorted(
         (

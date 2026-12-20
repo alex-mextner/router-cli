@@ -356,10 +356,17 @@ def _endpoint_at(entry: credentials.Entry, ip: str, port: int) -> str:
 def _given_port(raw: str) -> int:
     """The port typed after the address (``192.168.0.1:8080``), or 0."""
     given = credentials.host_key(raw).split("/", 1)[0]
-    if given.count(":") != 1:
+    if given.startswith("["):  # [v6-address]:port
+        tail = given.partition("]")[2]
+        if not tail.startswith(":"):
+            return 0
+        text = tail[1:]
+    elif given.count(":") == 1:
+        text = given.rsplit(":", 1)[1]
+    else:  # a bare IPv6 address, or no port at all
         return 0
-    text = given.rsplit(":", 1)[1]
-    if not text.isdigit() or not 0 < int(text) <= 65535:
+    # str.isdigit() is true for superscripts too, which int() then refuses
+    if not (text.isascii() and text.isdigit()) or not 0 < int(text) <= 65535:
         raise UsageError(
             what=f"{raw!r} has an invalid port",
             why=f"{text!r} is not a port number (1-65535)",
@@ -480,6 +487,14 @@ def entry_for_host(host: str) -> credentials.Entry | None:
     return credentials.entry(mac) if mac else None
 
 
+def stored_macs(mac: str | None) -> tuple[str, ...]:
+    """Every MAC the stored router that owns ``mac`` reported of itself (empty: none stored, or
+    no ``mac``). Reads credentials.json only: nothing is probed, an old file is not migrated."""
+    with credentials.no_migration():
+        found = credentials.entry(mac or "")
+    return found.macs if found else ()
+
+
 def stored_hosts(driver: str, *, last_known: bool = False) -> list[tuple[str, credentials.Entry]]:
     """(address, login) of every stored router of this driver family that can be found
     without a sweep (cache, neighbour table, inventory). The ones that cannot are skipped,
@@ -524,9 +539,9 @@ class Candidate:
         return (self.found[1] if self.found else "") or self.router.model
 
 
-def _probe(ip: str) -> tuple[str, str] | None:
+def _probe(base: str) -> tuple[str, str] | None:
     try:
-        return drivers.detect(_world.WORLD.transport(f"http://{ip}", PROBE_TIMEOUT_S))
+        return drivers.detect(_world.WORLD.transport(base, PROBE_TIMEOUT_S))
     except RouterCliError:
         return None
 
@@ -592,12 +607,20 @@ class _Roster:
         (if any) recognises it (GET only); a recognised web host becomes a candidate."""
         ips = [c.ip for c in self.cands if c.ip][:MAX_PROBED]
         ips += [ip for _r, ip in web_serving if ip not in ips][: MAX_PROBED - len(ips)]
+        bases = [self._base_of(ip) for ip in ips]
         with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as executor:
-            found_by_ip = dict(zip(ips, executor.map(_probe, ips), strict=True))
+            found_by_ip = dict(zip(ips, executor.map(_probe, bases), strict=True))
         for router, ip in web_serving:
             if found_by_ip.get(ip):
                 self.add(router, ip, "driver probe")
         self._apply(found_by_ip)
+
+    def _base_of(self, ip: str) -> str:
+        """Where to look at ``ip``: the endpoint a stored login of the router there succeeded on
+        (an https router is not asked over http), else plain http."""
+        hit = self.by_ip.get(ip)
+        entry = hit.router.entry if hit else None
+        return entry.base_for(ip) if entry else f"http://{ip}"
 
     def _apply(self, found_by_ip: dict[str, tuple[str, str] | None]) -> None:
         for ip, found in found_by_ip.items():

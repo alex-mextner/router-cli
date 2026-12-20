@@ -13,6 +13,7 @@ from typing import ClassVar
 import pytest
 from diag_helpers import FOREIGN_IP, GATEWAY, IFACE, at, night_lines, nm_line
 from diag_host import FakeProbes, make_host
+from fakelan import FakeLan
 
 from router_cli import credentials, routers
 from router_cli._errors import EXIT_FINDINGS, NotLoggedInError, UsageError
@@ -314,12 +315,7 @@ class FakeOnt:
     refuse = False
     events: ClassVar[list[str]] = []
 
-    recognised = True
-
-    @classmethod
-    def probe(cls, transport: object) -> str | None:
-        FakeOnt.events.append("probe")
-        return "HG-TEST" if FakeOnt.recognised else None
+    detected: tuple[str, str] | None = ("fake_ont", "HG-TEST")  # what GET-only detection names
 
     def __init__(self, transport: object, creds: object) -> None:
         self.creds = creds
@@ -348,18 +344,29 @@ class FakeOnt:
         return True
 
 
-def store_credentials(monkeypatch: pytest.MonkeyPatch, *, password: str | None = "s3cret") -> None:
+def store_credentials(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan, *, password: str | None = "s3cret"
+) -> None:
     entry = credentials.Entry("02:00:00:00:00:01", driver="fake_ont", username="root")
+    fakelan.add(GATEWAY, entry.mac, SimpleNamespace(base_url=f"http://{GATEWAY}"))  # type: ignore[arg-type]
+
+    def detect(transport: object) -> tuple[str, str] | None:
+        FakeOnt.events.append("probe")
+        return FakeOnt.detected
+
+    monkeypatch.setattr(diagnose.drivers, "detect", detect)
     monkeypatch.setattr(routers, "entry_for_host", lambda host: entry)
     monkeypatch.setattr(credentials, "password_for", lambda mac, driver, user: password)
     monkeypatch.setattr(diagnose.drivers, "get", lambda name: FakeOnt)
     FakeOnt.events = []
     FakeOnt.refuse = False
-    FakeOnt.recognised = True
+    FakeOnt.detected = ("fake_ont", "HG-TEST")
 
 
-def test_a_stored_credential_adds_the_gateways_own_readout(monkeypatch: pytest.MonkeyPatch) -> None:
-    store_credentials(monkeypatch)
+def test_a_stored_credential_adds_the_gateways_own_readout(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    store_credentials(monkeypatch, fakelan)
     facts = make_host_facts()
     contributed = Contributed()
     status = diagnose._read_devices(facts, contributed, login=True)
@@ -380,8 +387,9 @@ def test_a_stored_credential_adds_the_gateways_own_readout(monkeypatch: pytest.M
 
 def test_a_refused_login_is_one_attempt_and_a_degraded_status_not_a_failure(
     monkeypatch: pytest.MonkeyPatch,
+    fakelan: FakeLan,
 ) -> None:
-    store_credentials(monkeypatch)
+    store_credentials(monkeypatch, fakelan)
     FakeOnt.refuse = True
     contributed = Contributed()
     status = diagnose._read_devices(make_host_facts(), contributed, login=True)
@@ -392,8 +400,9 @@ def test_a_refused_login_is_one_attempt_and_a_degraded_status_not_a_failure(
 
 def test_without_a_stored_password_nothing_is_asked_and_nothing_is_reported(
     monkeypatch: pytest.MonkeyPatch,
+    fakelan: FakeLan,
 ) -> None:
-    store_credentials(monkeypatch, password=None)
+    store_credentials(monkeypatch, fakelan, password=None)
     contributed = Contributed()
     status = diagnose._read_devices(make_host_facts(), contributed, login=True)
     assert status.status == "skipped" and "router login" in status.detail
@@ -441,10 +450,10 @@ def test_a_gateway_swap_from_the_inventory_history_becomes_a_finding() -> None:
 
 def test_a_stored_credential_is_never_tried_on_a_box_the_driver_does_not_recognise(
     monkeypatch: pytest.MonkeyPatch,
+    fakelan: FakeLan,
 ) -> None:
-    store_credentials(monkeypatch)
-    FakeOnt.recognised = False  # the Ubee was replaced by a Huawei: the old password is not for it
-    monkeypatch.setattr(diagnose.drivers, "detect", lambda transport: ("huawei_hg8xxx", "HG-NEW"))
+    store_credentials(monkeypatch, fakelan)
+    FakeOnt.detected = ("huawei_hg8xxx", "HG-NEW")  # the Ubee was replaced by a Huawei
     contributed = Contributed()
     status = diagnose._read_devices(make_host_facts(), contributed, login=True)
     assert status.status == "degraded"
@@ -460,10 +469,10 @@ def test_a_stored_credential_is_never_tried_on_a_box_the_driver_does_not_recogni
 
 def test_a_box_no_driver_recognises_is_reported_without_a_guess(
     monkeypatch: pytest.MonkeyPatch,
+    fakelan: FakeLan,
 ) -> None:
-    store_credentials(monkeypatch)
-    FakeOnt.recognised = False
-    monkeypatch.setattr(diagnose.drivers, "detect", lambda transport: None)
+    store_credentials(monkeypatch, fakelan)
+    FakeOnt.detected = None
     status = diagnose._read_devices(make_host_facts(), Contributed(), login=True)
     assert status.status == "degraded"
     assert "the stored driver fake_ont is not what answers at 192.0.2.1" in status.detail
@@ -497,9 +506,9 @@ def test_the_uptimes_a_diagnosis_read_are_kept_where_router_uptime_finds_the_res
 
 
 def test_the_gateways_uptime_read_with_a_stored_login_is_kept(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan, tmp_path: Path
 ) -> None:
-    store_credentials(monkeypatch)
+    store_credentials(monkeypatch, fakelan)
     monkeypatch.setattr(diagnose, "_mesh_findings", lambda contributed, login: None)
     path = tmp_path / "inv.sqlite3"
     Inventory(path).close()
@@ -510,9 +519,9 @@ def test_the_gateways_uptime_read_with_a_stored_login_is_kept(
 
 
 def test_a_diagnosis_never_creates_the_inventory_to_keep_a_reading(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan, tmp_path: Path
 ) -> None:
-    store_credentials(monkeypatch)
+    store_credentials(monkeypatch, fakelan)
     absent = tmp_path / "absent.sqlite3"
     diagnose.adapt_siblings(make_host_facts(), absent, login=True)
     assert not absent.exists()

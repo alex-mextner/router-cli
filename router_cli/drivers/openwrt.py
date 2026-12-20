@@ -30,6 +30,7 @@ from typing import Any, ClassVar
 from .._errors import (
     MissingTargetError,
     NotLoggedInError,
+    RouterCliError,
     RouterError,
     UsageError,
     unknown_item,
@@ -246,7 +247,40 @@ class OpenWrt(BaseDriver):
             vendor="OpenWrt",
             firmware=str(release.get("description") or release.get("version") or ""),
             hardware=str(board.get("board_name", "")),
+            macs=self._own_macs(),
         )
+
+    def _own_macs(self) -> list[str]:
+        """The MACs this box answers LAN traffic with: the LAN bridge first, then each radio's
+        BSSID. Best effort (an rpcd without ``network.device`` / ``iwinfo`` just says less). The
+        WAN port is left out: its MAC may be cloned from the router this one replaced."""
+        found = [*self._lan_bridge_macs(), *self._radio_macs()]
+        macs = [normalize_mac(m) for m in found if isinstance(m, str) and is_mac(m)]
+        return [m for i, m in enumerate(macs) if m != "00:00:00:00:00:00" and m not in macs[:i]]
+
+    def _lan_bridge_macs(self) -> list[Any]:
+        try:
+            dump = self.call("network.interface", "dump")
+            interfaces = dump.get("interface", []) if isinstance(dump, dict) else []
+            lan = next(
+                (i for i in interfaces if isinstance(i, dict) and i.get("interface") == "lan"), {}
+            )
+            device = lan.get("l3_device") or lan.get("device")
+            if not device:
+                return []
+            status = self.call("network.device", "status", {"name": str(device)})
+        except RouterCliError:
+            return []  # an rpcd without network.device: the radios may still say something
+        return [status.get("macaddr")] if isinstance(status, dict) else []
+
+    def _radio_macs(self) -> list[Any]:
+        try:
+            wireless = self.call("iwinfo", "devices")
+            names = wireless.get("devices", []) if isinstance(wireless, dict) else []
+            infos = [self.call("iwinfo", "info", {"device": name}) for name in names]
+        except RouterCliError:
+            return []  # no wireless, or no iwinfo
+        return [i.get("bssid") for i in infos if isinstance(i, dict)]
 
     def status(self) -> Status:
         info = self.info()

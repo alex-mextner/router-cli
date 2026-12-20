@@ -608,3 +608,44 @@ def test_ha_registry(tmp_path: Path) -> None:
     phone = facts["02:00:00:00:00:44"]
     assert phone["matched"] == "name" and phone["model"] == "iPhone"  # two phones, same name
     assert ha_registry.load(tmp_path / "missing") == []
+
+
+def test_the_gateways_other_interfaces_include_the_macs_its_login_reported() -> None:
+    from router_cli import credentials
+    from router_cli.commands.discover import _gateway_interfaces
+    from router_cli.lan.sweep import Neighbor
+
+    lan_mac, radio, far = "02:00:00:00:aa:10", "02:00:00:00:aa:14", "02:00:00:00:ee:99"
+    stranger = "02:00:00:00:77:01"
+    credentials.store(lan_mac, "openwrt", "root", "pw", macs=[far])
+    neigh = {
+        "192.168.0.1": Neighbor("192.168.0.1", lan_mac, "REACHABLE"),
+        "192.168.0.2": Neighbor("192.168.0.2", radio, "REACHABLE"),  # numbered next to it
+        "192.168.0.3": Neighbor("192.168.0.3", far, "REACHABLE"),  # it said so at login
+        "192.168.0.9": Neighbor("192.168.0.9", stranger, "REACHABLE"),
+    }
+    assert _gateway_interfaces(neigh, lan_mac) == {"192.168.0.2": radio, "192.168.0.3": far}
+    assert _gateway_interfaces(neigh, None) == {}
+
+
+def test_the_macs_a_router_reported_of_itself_fold_into_one_device(inv: Inventory) -> None:
+    """A radio MAC numbered far from the LAN MAC is not near it, but the router said at login that
+    it is its own: one device, the others are its interfaces."""
+    lan_mac, radio, other = "02:00:00:00:00:b0", "02:00:00:00:00:f7", "02:00:00:00:00:c3"
+    inv.record_discovery(
+        [
+            Sighting(
+                lan_mac,
+                "10.9.8.1",
+                facts={
+                    "router": {"driver": "openwrt", "macs": [lan_mac, radio, "02:00:00:00:0e:0e"]}
+                },
+            ),
+            Sighting(radio, "10.9.8.2"),
+            Sighting(other, "10.9.8.3"),
+        ],
+        at=at(0),
+    )
+    devices = {d["mac"]: d for d in inv.devices("all", now=datetime.fromtimestamp(T0, UTC))}
+    assert set(devices) == {lan_mac, other}  # the radio is folded in; a MAC not present is ignored
+    assert [i["mac"] for i in devices[lan_mac]["interfaces"]] == [lan_mac, radio]

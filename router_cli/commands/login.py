@@ -44,7 +44,7 @@ from .._errors import (
     UsageError,
 )
 from ..lan import world as _world
-from ..models import is_ipv4
+from ..models import is_ipv4, is_mac
 from . import _common as C
 
 NAME = "login"
@@ -213,6 +213,17 @@ class Item:
         return (self.found[1] if self.found else "") or (self.router.model if self.router else "")
 
 
+class NothingToSend(NotLoggedInError):
+    """The stored login cannot be sent (no user name, no password): it was never tried, so it
+    has not failed."""
+
+
+def _incomplete(stored: credentials.Entry, name: str) -> bool:
+    """A stored login without the user name its family has no default for (FRITZ!Box): it
+    cannot be sent, and ``router login --user <name>`` completes it."""
+    return not stored.username and not C.default_user(name)
+
+
 def _stored_or_plain(entry: credentials.Entry | None, ip: str | None) -> str:
     """Where a login to the router at ``ip`` goes: the endpoint its stored login succeeded on
     (an https router is never asked over http), else plain http."""
@@ -279,7 +290,8 @@ def _what(item: Item) -> str:
 
 def _state(item: Item, args: argparse.Namespace, check: bool) -> str:
     """none / stale / stored (a login is stored; not tried) / stored, not on the LAN; with
-    ``check`` the stored login is tried once and the state is ok / stored-but-failing. Checking
+    ``check`` the stored login is tried once and the state is ok / stored-but-failing (a login that
+    cannot be sent at all is ``incomplete``, never ``stored-but-failing``). Checking
     costs one real login per router (a Huawei's ends the browser's session and a wrong password
     spends one of its three attempts), so it is never done unasked."""
     stored = item.stored
@@ -292,10 +304,14 @@ def _state(item: Item, args: argparse.Namespace, check: bool) -> str:
     name = item.found[0] if item.found else stored.driver
     if not name or not credentials.entry_is_for(stored, name):
         return "stale"
+    if _incomplete(stored, name):
+        return "incomplete (no user name stored: `router login --user <name>`)"
     if not check:
         return "stored"
     try:
         _verify_stored(args, item, name, stored)
+    except NothingToSend as exc:
+        return f"incomplete ({exc.what})"
     except NotLoggedInError:
         return "stored-but-failing"
     except RouterCliError as exc:
@@ -439,12 +455,12 @@ def _verify_stored(
     """One login with the stored password; NotLoggedInError when it is not accepted."""
     user = C.resolve_user(args, item.stored, name)
     if not user:  # a family with no default user (FRITZ!Box) and none stored: nothing to try
-        raise NotLoggedInError(
+        raise NothingToSend(
             what="a stored login without a user name", why="", how="log in again with --user"
         )
     secret = credentials.password_for(stored.mac, name, user)
     if not secret:
-        raise NotLoggedInError(what="a stored login without a password", why="", how="log in again")
+        raise NothingToSend(what="a stored login without a password", why="", how="log in again")
     driver = _open(args, item, name)
     driver.preflight()
     try:
@@ -496,10 +512,17 @@ def _stored_login_is_enough(args: argparse.Namespace, item: Item, name: str) -> 
         return ""
     if not credentials.entry_is_for(stored, name) or not item.reachable:
         return ""
+    if _incomplete(stored, name):  # nothing could ever be sent with it: this login completes it
+        return ""
     if not args.check:
         return "already-stored"
     try:
         _verify_stored(args, item, name, stored)
+    except NothingToSend as exc:
+        print(
+            f"{item.ip}: the stored login is incomplete ({exc.what}); asking again", file=sys.stderr
+        )
+        return ""
     except NotLoggedInError as exc:
         print(
             f"{item.ip}: the stored login is not accepted any more ({exc.what}); asking again",
@@ -614,12 +637,21 @@ def _chosen_name(args: argparse.Namespace, item: Item, info: Any, cls: Any) -> s
     its vendor and model, else its family's title; made unique among the stored routers."""
     stored = item.stored
     label = f"{info.vendor} {info.model}".strip() if info else ""
-    wanted = (
-        args.name
-        or (stored.name if stored else "")
-        or (item.router.name if item.router else "")
-        or label
-        or cls.title
+    # a name that is a MAC (an SSID or hostname a device made up) would be matched as a MAC
+    # selector: it is never taken over from what a router or the inventory says
+    wanted = next(
+        (
+            n
+            for n in (
+                args.name,
+                stored.name if stored else "",
+                item.router.name if item.router else "",
+                label,
+                cls.title,
+            )
+            if n and not is_mac(n)
+        ),
+        "",
     )
     return _free_name(wanted, item.mac or "")
 
@@ -817,6 +849,12 @@ def _print_outcome(rows: list[dict[str, Any]], single: bool) -> None:
 
 def run(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
+    if args.name and is_mac(args.name):
+        raise UsageError(
+            what=f"--name {args.name!r} is a MAC address",
+            why="a router named like a MAC would answer to that MAC as a selector",
+            how="pick a name that is not a MAC",
+        )
     items, single = _items_for(args)
     if args.list:
         return _list(args, items)
