@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from helpers import FIXTURES, UbeeFake, creds
 
-from router_cli import __version__, cli
+from router_cli import __version__, cli, drivers
 from router_cli.commands import _common
 from router_cli.drivers.ubee_evw32c import UbeeEVW32C
 
@@ -55,11 +55,14 @@ def test_every_command_is_in_a_help_group_and_every_group_entry_is_a_command() -
 def test_drivers_json(capsys: pytest.CaptureFixture[str]) -> None:
     code, out = run(capsys, "drivers", "--json")
     data = json.loads(out)
-    assert code == 0 and {"ubee_evw32c", "openwrt", "miwifi", "huawei_hg8xxx", "tp_link"} <= set(
-        data
-    )
+    assert code == 0 and set(data) == set(drivers.DRIVERS)  # every registered driver, no list here
     assert "ubee" in data["ubee_evw32c"]["aliases"]
     assert "huawei" in data["huawei_hg8xxx"]["aliases"]
+    for name, info in data.items():
+        assert info["title"] and info["capabilities"], name
+        assert {a for a, target in drivers.ALIASES.items() if target == name} == set(
+            info["aliases"]
+        )
 
 
 def test_reserve_dry_run_json(fake_router: UbeeFake, capsys: pytest.CaptureFixture[str]) -> None:

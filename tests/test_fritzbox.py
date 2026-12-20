@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fakelan import FakeLan
 from fritz_fakes import FRITZ, FritzFake, fixture_text
 from helpers import UbeeFake, UbusFake, creds
 from huawei_fakes import HuaweiFake
@@ -490,35 +491,27 @@ def test_inventory_update_polls_a_fritzbox(
     assert summary["seen"] == 4 and summary["router"]["driver"] == "fritzbox"
 
 
-def test_router_login_checks_the_password_with_one_attempt_and_stores_per_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_router_login_checks_the_password_with_one_attempt_and_stores_by_mac(
+    fakelan: FakeLan, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from router_cli.commands import login
-
-    monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path / "cfg"))
     fake = FritzFake()
-    monkeypatch.setattr(login, "HttpTransport", lambda base, timeout: fake)
-    monkeypatch.setattr(_common, "HttpTransport", lambda base, timeout: fake)
+    fakelan.add("192.168.0.1", LAN, fake)
     argv = ["login", "--host", "192.168.0.1", "--user", "tester", "--password-stdin", "--json"]
     monkeypatch.setattr("sys.stdin", io.StringIO("wrong\n"))
     assert cli.main(argv) == 8  # not logged in
     capsys.readouterr()
-    assert fake.rejected_auths == 1 and credentials.entry("192.168.0.1") is None
+    assert fake.rejected_auths == 1 and credentials.entry(LAN) is None
     assert ":49000/tr64desc.xml" in fake.gets  # preflight looked before the prompt
     monkeypatch.setattr("sys.stdin", io.StringIO("secret\n"))
     assert cli.main(argv) == 0
     data = json.loads(capsys.readouterr().out)
     assert (data["driver"], data["user"], data["verified"]) == ("fritzbox", "tester", True)
-    saved = credentials.entry("192.168.0.1")
+    saved = credentials.entry(LAN)
     assert saved is not None and (saved.driver, saved.username) == ("fritzbox", "tester")
 
 
-def test_detect_names_the_vendor(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from router_cli.commands import detect
-
-    monkeypatch.setattr(detect, "HttpTransport", lambda base, timeout: FritzFake())
+def test_detect_names_the_vendor(fakelan: FakeLan, capsys: pytest.CaptureFixture[str]) -> None:
+    fakelan.add("192.168.0.1", LAN, FritzFake())
     assert cli.main(["detect", "--host", "192.168.0.1", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert (data["driver"], data["model"], data["vendor"]) == ("fritzbox", "FRITZ!Box 7590", "AVM")

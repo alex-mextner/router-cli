@@ -14,8 +14,8 @@ from .asuswrt import AsusWRT
 from .base import BaseDriver, Capability
 from .fritzbox import FritzBox
 from .huawei_hg8xxx import HuaweiHG8xxx
-from .mikrotik import MikroTik
 from .keenetic import Keenetic
+from .mikrotik import MikroTik
 from .miwifi import MiWiFi
 from .openwrt import OpenWrt
 from .tp_link import TpLink
@@ -41,6 +41,9 @@ DRIVERS: dict[str, type[BaseDriver]] = {
     AsusWRT.name: AsusWRT,
     # before OpenWrt too: its probe is one specific document, /jason_boxinfo.xml (FRITZ!OS only)
     FritzBox.name: FritzBox,
+    # LAST: its probe (`cgi-bin/luci` / `luci-static` anywhere on `/`) is the loosest, and
+    # LuCI-derived firmware other than OpenWrt carries those words too: every specific probe
+    # above must get its turn before this one can claim the host
     OpenWrt.name: OpenWrt,
 }
 
