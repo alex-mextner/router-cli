@@ -77,6 +77,7 @@ class RouterInfo:
     firmware: str = ""
     hardware: str = ""
     serial: str = ""
+    macs: list[str] = field(default_factory=list)
 
 
 @dataclass
