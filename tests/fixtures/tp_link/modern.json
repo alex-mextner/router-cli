@@ -1,0 +1,54 @@
+{
+  "admin/status?form=all": {
+    "lan_macaddr": "02-00-00-00-AA-01",
+    "wan_macaddr": "02-00-00-00-AA-02",
+    "lan_ipv4_ipaddr": "192.168.0.1",
+    "wan_ipv4_ipaddr": "192.0.2.10",
+    "wan_ipv4_gateway": "192.0.2.1",
+    "wan_ipv4_uptime": "86400",
+    "conn_type": "dhcp",
+    "cpu_usage": 0.12,
+    "mem_usage": 0.4,
+    "access_devices_wired": [
+      {"wire_type": "wired", "macaddr": "02-00-00-00-00-10", "ipaddr": "192.168.0.50", "hostname": "synthetic-pc"}
+    ],
+    "access_devices_wireless_host": [
+      {"wire_type": "5G", "macaddr": "02-00-00-00-00-11", "ipaddr": "192.168.0.51", "hostname": "synthetic-phone"},
+      {"wire_type": "2.4G", "macaddr": "02-00-00-00-00-12", "ipaddr": "192.168.0.52", "hostname": "Unknown"}
+    ],
+    "access_devices_wireless_guest": [
+      {"wire_type": "2.4G", "macaddr": "02-00-00-00-00-13", "ipaddr": "192.168.0.53", "hostname": "synthetic-guest"}
+    ]
+  },
+  "admin/firmware?form=upgrade": {
+    "model": "Archer AX-Synthetic",
+    "hardware_version": "Archer AX-Synthetic v1.0",
+    "firmware_version": "1.0.0 Build 20200101 rel.00000(EU)"
+  },
+  "admin/network?form=status_ipv4": {
+    "wan_macaddr": "02-00-00-00-AA-02",
+    "wan_ipv4_ipaddr": "192.0.2.10",
+    "wan_ipv4_gateway": "192.0.2.1",
+    "wan_ipv4_netmask": "255.255.255.0",
+    "wan_ipv4_pridns": "198.51.100.53",
+    "wan_ipv4_snddns": "0.0.0.0",
+    "lan_macaddr": "02-00-00-00-AA-01",
+    "lan_ipv4_ipaddr": "192.168.0.1",
+    "lan_ipv4_netmask": "255.255.255.0"
+  },
+  "admin/wireless?form=wireless_2g": {"wireless_2g_ssid": "synthetic-2g", "macaddr": "02-00-00-00-AA-03"},
+  "admin/wireless?form=wireless_5g": {"wireless_5g_ssid": "synthetic-5g", "bssid": "02-00-00-00-AA-04"},
+  "admin/wireless?form=statistics": [
+    {"mac": "02-00-00-00-00-11", "type": "5G", "txpkts": 10, "rxpkts": 20},
+    {"mac": "02-00-00-00-00-14", "type": "5G", "txpkts": 1, "rxpkts": 2}
+  ],
+  "admin/dhcps?form=client": [
+    {"macaddr": "02-00-00-00-00-10", "ipaddr": "192.168.0.50", "name": "synthetic-pc", "leasetime": "7200"},
+    {"macaddr": "02-00-00-00-00-11", "ipaddr": "192.168.0.51", "name": "synthetic-phone", "leasetime": "01:30:00"},
+    {"macaddr": "02-00-00-00-00-15", "ipaddr": "192.168.0.55", "name": "none", "leasetime": "Permanent"}
+  ],
+  "admin/dhcps?form=reservation": [
+    {"mac": "02-00-00-00-00-10", "ip": "192.168.0.50", "comment": "desk", "hostname": "desk", "enable": "on"},
+    {"mac": "02-00-00-00-00-16", "ip": "192.168.0.56", "comment": "off", "hostname": "off", "enable": "off"}
+  ]
+}
