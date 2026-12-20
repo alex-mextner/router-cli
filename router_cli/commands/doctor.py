@@ -308,7 +308,7 @@ def _driver_checks(
 ) -> str | int:
     """The driver and gateway rows. Returns the driver the rest of the checks run with, or
     the exit code when the configured one is not (or no driver) for this host."""
-    host = credentials.host_key(base)
+    host = C.resolve_target(args).ip  # the bare address: a pinned port is not part of it
     state = gateway_state(host)
     gateway = judge_gateway(state, found, time.time()) if state else None
     try:

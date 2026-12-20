@@ -348,6 +348,17 @@ def _host_part(raw: str) -> str:
     )
 
 
+def _endpoint_at(entry: credentials.Entry, ip: str, port: int) -> str:
+    """``entry``'s endpoint at ``ip``, on ``port`` when the user named one."""
+    return f"{entry.scheme or 'http'}://{ip}" + (f":{port}" if port else "")
+
+
+def _given_port(raw: str) -> int:
+    """The port typed after the address (``192.168.0.1:8080``), or 0."""
+    given = credentials.host_key(raw).split("/", 1)[0]
+    return int(given.rsplit(":", 1)[1]) if given.count(":") == 1 else 0
+
+
 def _pinned(entry: credentials.Entry | None, base: str) -> bool:
     """Whether ``base`` is the https endpoint a stored login pinned (so a failure to reach it
     must be refused, never retried over plain http)."""
@@ -359,7 +370,7 @@ def raw_target(raw: str, source: str) -> Target:
     MAC answering there (one probe), finds the stored router with it and refreshes the cache."""
     base = normalize_base(raw)
     host = _host_part(raw)
-    explicit = "://" in raw or ":" in credentials.host_key(raw).split("/", 1)[0]
+    explicit = "://" in raw  # only a scheme is a choice; a bare port keeps the stored scheme
     mac = _world.WORLD.mac_at(host) if is_ipv4(host) else None
     router = None
     entry = None
@@ -370,7 +381,7 @@ def raw_target(raw: str, source: str) -> Target:
     # the login is the one stored for the MAC that answers; an inventory grouping of two
     # devices is a display matter and authorises nothing
     if entry and not explicit:
-        base = entry.base_for(host)  # the endpoint its login succeeded on, not a guess
+        base = _endpoint_at(entry, host, _given_port(raw) or entry.port)  # its login's scheme
     return Target(base, host, mac, router, source, entry, pinned=_pinned(entry, base))
 
 
@@ -562,6 +573,8 @@ class _Roster:
             return
         existing.why.append("default gateway")
         existing.ip, existing.reachable = gateway, True  # its MAC answers there now
+        if existing.router.entry is None:
+            existing.router.mac = gw_mac  # an unstored group is stored under the MAC verified here
         self.by_ip[gateway] = existing
 
     def probe(self, web_serving: list[tuple[Router, str]]) -> None:

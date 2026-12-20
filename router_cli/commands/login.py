@@ -567,9 +567,10 @@ def _login(
     if note:
         print(note, file=sys.stderr)
     password, typed = _authenticate(args, item, name, user, shared, driver)
+    endpoint = _endpoint_of(item, driver)  # what accepted the password, before any later read
     if typed:
         _offer_sharing(args, name, password, others, shared)
-    where, path, chosen = _learn(args, item, name, cls, user, password, driver)
+    where, path, chosen = _learn(args, item, name, cls, user, password, driver, endpoint)
     row.update(status="stored", verified=True, stored_in=where, file=str(path), name=chosen)
     return row
 
@@ -620,6 +621,7 @@ def _learn(
     user: str,
     password: str,
     driver: Any,
+    endpoint: tuple[str, int],
 ) -> tuple[str, Any, str]:
     """After a working login: read the router's own identity, store the login under its MAC
     and teach the inventory. Returns (where the password went, the file, the name it has)."""
@@ -628,7 +630,7 @@ def _learn(
         info = driver.info()
     macs = _own_macs(item, info)
     mac = macs[0]
-    scheme, port = _endpoint_of(item, driver)
+    scheme, port = endpoint
     chosen = _chosen_name(args, item, info, cls)
     where, path = credentials.store(
         mac,

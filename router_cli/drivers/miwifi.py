@@ -102,6 +102,7 @@ import random
 import re
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -677,7 +678,20 @@ def _init_info_url(host: str) -> str:
     return f"http://{host}{INIT_INFO}"
 
 
-def _stored_credentials(host: str) -> tuple[str, str] | None:
+def _on_stored_endpoint(entry: Any, base_url: str) -> bool:
+    """Whether ``base_url`` (what the node's transport really talks to, after any redirect) is
+    the scheme and port the stored login succeeded on: a password is only sent where it works,
+    never to another service on the box or over a weaker scheme."""
+    parts = urllib.parse.urlsplit(base_url)
+    scheme = parts.scheme or "http"
+    default = 443 if scheme == "https" else 80
+    return (scheme, parts.port or default) == (
+        entry.scheme or "http",
+        entry.port or (443 if entry.scheme == "https" else 80),
+    )
+
+
+def _stored_credentials(host: str, transport: Transport) -> tuple[str, str] | None:
     """The password stored for the router answering at exactly this host (its MAC) as a Xiaomi
     login. A mesh shares one admin password, but a password stored for another node is never
     tried here."""
@@ -689,7 +703,7 @@ def _stored_credentials(host: str) -> tuple[str, str] | None:
         return None
     if entry is None or (entry.driver and entry.driver != "miwifi"):
         return None
-    if entry.pinned_https:  # the mesh probes speak plain http: a pinned https login is not sent
+    if not _on_stored_endpoint(entry, transport.base_url):
         return None
     user = entry.username or "admin"
     secret = credentials.password_for(entry.mac, "miwifi", user)
@@ -730,7 +744,7 @@ def _probe(host: str, make: TransportFactory, timeout: float, login: bool) -> No
 
 
 def _session(out: NodeProbe, transport: Transport, raw: dict[str, Any], host: str) -> None:
-    creds = _stored_credentials(host)
+    creds = _stored_credentials(host, transport)
     if creds is None:
         out.admin_state = "skipped"
         return

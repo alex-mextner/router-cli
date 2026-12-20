@@ -816,9 +816,52 @@ def test_a_relogin_without_an_endpoint_keeps_the_stored_one(https_router: Huawei
     assert entry is not None and (entry.scheme, entry.port) == ("https", 8443)
 
 
-def test_a_mesh_probe_never_sends_an_https_pinned_login_over_http() -> None:
+class _AtBase:
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+
+
+def test_a_mesh_probe_sends_a_stored_login_only_where_it_was_made(fakelan: FakeLan) -> None:
     from router_cli.drivers.miwifi import _stored_credentials
+
+    fakelan.add(OLD, MAC)
 
     credentials.store(MAC, "miwifi", "admin", "pw", scheme="https")
     addresses.remember(MAC, OLD, "host")
-    assert _stored_credentials(OLD) is None
+    assert _stored_credentials(OLD, _AtBase(f"http://{OLD}")) is None  # not over a weaker scheme
+    assert _stored_credentials(OLD, _AtBase(f"https://{OLD}")) == ("admin", "pw")  # an upgrade
+    credentials.store(MAC, "miwifi", "admin", "pw", scheme="http", port=8080)
+    assert _stored_credentials(OLD, _AtBase(f"http://{OLD}")) is None  # not another service
+    assert _stored_credentials(OLD, _AtBase(f"http://{OLD}:8080")) == ("admin", "pw")
+
+
+def test_a_port_only_host_keeps_the_stored_scheme(
+    https_router: HuaweiFake, fakelan: FakeLan
+) -> None:
+    assert cli.main(["status", "--host", "192.168.0.1:9443", "--json"]) == 0
+    assert fakelan.bases == ["https://192.168.0.1:9443"]  # never http on a bare port
+
+
+def test_a_failure_after_a_pinned_router_answered_is_not_rewritten_as_a_downgrade_refusal(
+    https_router: HuaweiFake, fakelan: FakeLan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    https_router.overrides["/html/ssmp/deviceinfo/deviceinfo.asp"] = NetworkError(
+        what="could not reach the page", why="reset by peer", how=""
+    )
+    assert cli.main(["status"]) == 7
+    err = capsys.readouterr().err
+    assert "could not reach the page" in err and "fall back" not in err
+
+
+def test_the_gateway_candidate_is_stored_under_the_mac_verified_at_its_address(
+    fakelan: FakeLan,
+) -> None:
+    with Inventory() as inv:  # the inventory groups A (the live gateway) with B, B listed first
+        inv.record_discovery(
+            [Sighting(OTHER, "192.168.0.2"), Sighting(MAC, "192.168.0.1")], full_sweep=False
+        )
+        inv.save_fact(OTHER, "ha", {"macs": [OTHER, MAC], "name": "x"})
+    fakelan.add("192.168.0.1", MAC, HuaweiFake())
+    fakelan.gateway_ip = "192.168.0.1"
+    gateway = next(c for c in routers.candidates() if "default gateway" in c.why)
+    assert gateway.router.mac == MAC
