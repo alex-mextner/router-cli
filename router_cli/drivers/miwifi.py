@@ -23,7 +23,10 @@ PROTOCOL (read-only here)
                                                    ``type`` 0/1/2 (wired / 2.4 / 5), rates
                                                    but no totals (fallback)
     ``GET  /cgi-bin/luci/;stok=T/api/misystem/status``       ``hardware.mac``: this node's
-                                                   LAN MAC; ``dev``: totals for some clients
+                                                   LAN MAC; ``upTime``: seconds since this node
+                                                   booted, a decimal string ("8220952.27", what
+                                                   ``status`` and ``uptime_s`` report); ``dev``:
+                                                   totals for some clients
     ``GET  /cgi-bin/luci/;stok=T/api/xqnetwork/wifi_connect_devices``   the stations
                                                    associated to THIS node's radios: mac,
                                                    ``wifiIndex`` (1 2.4 GHz, 2 5 GHz) and
@@ -57,22 +60,74 @@ SIGNAL
     Current firmware answers everything but ``init_info`` on plain HTTP with a redirect to
     HTTPS (self-signed certificate); ``HttpTransport`` follows it. Over IPv6 link-local the
     node's nginx wants ``Host: localhost`` (``HttpTransport(host_header=...)``).
+
+MESH HEALTH (``mesh_health``, ``router mesh``)
+    Two answers need no token and are enough to say whether a node is there and what it is.
+    Seen on firmware 1.0.180 (RD28 satellite, wired backhaul, root dead), 2026-12:
+
+    ``init_info``   ``model`` / ``hardware`` / ``displayName`` / ``romversion``; ``routername``
+                    (the name shown in the Xiaomi app); ``bdregion`` / ``server`` /
+                    ``countrycode``; ``inited`` (0 = the setup wizard never finished: factory
+                    defaults); ``wifi_ap`` (1 = access-point / bridge mode, reported by every
+                    node of a bridged mesh; 0 is read as router mode, never captured);
+                    ``connect`` (the node's own internet check: 0 on every bridged node, so
+                    only meaningful in router mode); ``child_router`` ("1" a satellite; the
+                    satellite above said "0"); ``mesh_nodes`` (a key only a root carries).
+                    Device identifiers (``routerId``, ``id``, ``imei``, ``miioDid``) come with
+                    it and are never kept. No uptime and no LAN MAC are public.
+    ``topo_graph``  the node's own view: ``mode`` (2 root, 3 satellite; a root's list of a
+                    satellite says 1), ``ip``, ``name``, ``locale`` (its placement; "default"
+                    = never set, or reset), ``ssid``, and on a root ``leafs`` (every satellite).
+    An admin session (``mesh_health(login=True)``, the default; only with a password stored
+    for that very node) adds: uptime and LAN MAC (``misystem/status``, captured), the network
+    mode (``xqnetwork/get_netmode``), the node's own LAN address and its DHCP server
+    (``xqnetwork/lan_info``, ``xqnetwork/lan_dhcp``; these three are documented by the firmware
+    family, not captured on 1.0.180) and the node list where ``topo_graph`` is not public. The
+    public answers stay the fallback. Everything else comes from the inventory
+    (``known_mesh_nodes``) and the kernel's ARP table.
+
+    A Xiaomi node in router mode runs NAT and a DHCP server on its own LAN, by default
+    ``192.168.31.0/24`` with itself at ``192.168.31.1``: beside the real DHCP server it hands
+    out a lease with no route to the internet. ``FACTORY_SUBNET`` is that default.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import http.client
+import ipaddress
 import json
 import random
 import re
+import threading
 import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
-from .._errors import NotLoggedInError, RouterCliError, RouterError
-from ..http import HttpRequest, Transport
-from ..models import Device, RouterInfo, is_mac, normalize_mac
+from .._errors import NetworkError, NotLoggedInError, RouterCliError, RouterError, UsageError
+from ..http import HttpRequest, HttpTransport, Transport, is_lan_host, normalize_base
+from ..mesh.admin import parse_admin
+from ..mesh.findings import assess
+from ..mesh.known import known_mesh_nodes
+from ..mesh.model import (
+    HOST_RE,
+    AdminFacts,
+    KnownNodes,
+    MeshReport,
+    Topology,
+    addr,
+    iso,
+    parse_init_info,
+    text,
+)
+from ..mesh.rows import NodeProbe, Row, build_rows, list_satellites
+from ..models import Device, RouterInfo, Status, format_uptime, is_mac, normalize_mac
 from .base import BaseDriver, Capability
+
+if TYPE_CHECKING:
+    from ..lan.sweep import Neighbor
 
 # Not a secret: the fixed salt every Xiaomi router's web UI uses to hash the password before
 # sending it (it ships in the firmware's public JavaScript and in open-source integrations).
@@ -183,6 +238,13 @@ def self_mac_of(status: dict[str, Any] | None) -> str | None:
     """This node's LAN MAC, from ``misystem/status`` (``hardware.mac``)."""
     hardware = (status or {}).get("hardware")
     return _mac(hardware.get("mac")) if isinstance(hardware, dict) else None
+
+
+def uptime_of(status: dict[str, Any] | None) -> int | None:
+    """Seconds since the node booted, from ``misystem/status`` (``upTime``, a decimal string
+    such as "8220952.27"); None when the answer has none."""
+    seconds = _int((status or {}).get("upTime"))
+    return seconds if seconds is not None and seconds >= 0 else None
 
 
 def parse_clients(
@@ -298,6 +360,27 @@ def merge_clients(views: list[list[MiClient]]) -> list[MiClient]:
     return sorted(merged.values(), key=lambda c: c.mac)
 
 
+def _mesh_node(node: Any, root: bool) -> dict[str, Any] | None:
+    """One node of a ``topo_graph``, or None when it names neither a MAC nor an address."""
+    if not isinstance(node, dict):
+        return None
+    mac = _mac(node.get("mac") or node.get("macaddr"))
+    ip = str(node.get("ip") or "") or None
+    if not (mac or ip):
+        return None
+    return {
+        "mac": mac,
+        "ip": ip,
+        "name": (str(node.get("name") or "").strip() or None),
+        "locale": (str(node.get("locale") or "").strip() or None),
+        "hardware": node.get("hardware"),
+        "root": root,
+        "mode": _int(node.get("mode")),
+        "link_type": node.get("link_type"),
+        "clients": _int(node.get("onlines")),
+    }
+
+
 def parse_mesh_nodes(topo: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Every node of ``topo_graph``, root first: ``{mac, ip, name, locale, hardware, root,
     mode, link_type, clients}``. ``locale`` is the placement the user picked in the Mi Home /
@@ -307,26 +390,12 @@ def parse_mesh_nodes(topo: dict[str, Any] | None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
     def walk(node: Any, root: bool) -> None:
-        if not isinstance(node, dict):
-            return
-        mac = _mac(node.get("mac") or node.get("macaddr"))
-        ip = str(node.get("ip") or "") or None
-        if mac or ip:
-            out.append(
-                {
-                    "mac": mac,
-                    "ip": ip,
-                    "name": (str(node.get("name") or "").strip() or None),
-                    "locale": (str(node.get("locale") or "").strip() or None),
-                    "hardware": node.get("hardware"),
-                    "root": root,
-                    "mode": _int(node.get("mode")),
-                    "link_type": node.get("link_type"),
-                    "clients": _int(node.get("onlines")),
-                }
-            )
-        for child in node.get("leafs") or node.get("nodes") or []:
-            walk(child, False)
+        summary = _mesh_node(node, root)
+        if summary is not None:
+            out.append(summary)
+        if isinstance(node, dict):
+            for child in node.get("leafs") or node.get("nodes") or []:
+                walk(child, False)
 
     walk((topo or {}).get("graph"), True)
     return out
@@ -337,7 +406,7 @@ class MiWiFi(BaseDriver):
     title: ClassVar[str] = "Xiaomi MiWiFi router / mesh (local LuCI JSON API)"
     vendor: ClassVar[str] = "Xiaomi"
     capabilities: ClassVar[frozenset[Capability]] = frozenset(
-        {Capability.DEVICES, Capability.LOGIN}
+        {Capability.STATUS, Capability.DEVICES, Capability.LOGIN}
     )
     access_point: ClassVar[bool] = True
     notes: ClassVar[list[str]] = [
@@ -346,12 +415,22 @@ class MiWiFi(BaseDriver):
         "on a mesh the root node has IPs/names/traffic; each node has its own radios' "
         "stations: `router discover` asks every node (same admin password)",
         "rssi is estimated from the firmware's signal figure (not reported in dBm)",
+        "`router mesh`: every node's model, ROM, mode (router / access point), root or "
+        "satellite and whether it answers, from public answers only (no login)",
     ]
 
-    def __init__(self, transport: Transport, credentials: Any = None) -> None:
+    def __init__(
+        self,
+        transport: Transport,
+        credentials: Any = None,
+        *,
+        init_info: dict[str, Any] | None = None,
+    ) -> None:
+        """``init_info``: the node's public answer, when the caller already has it (saves
+        the second GET a login makes)."""
         super().__init__(transport, credentials)
         self._token: str | None = None
-        self._init: dict[str, Any] | None = None
+        self._init: dict[str, Any] | None = init_info
         self.lan_mac: str | None = None  # this node's LAN MAC, once ``clients`` ran
 
     # ── session ──────────────────────────────────────────────────────────────
@@ -479,6 +558,20 @@ class MiWiFi(BaseDriver):
             hardware=str(data.get("hardware") or ""),
         )
 
+    def uptime_s(self) -> int | None:
+        return uptime_of(self.api("misystem/status"))
+
+    def status(self) -> Status:
+        """The public answer (model, ROM) and, behind the admin login, the node's uptime."""
+        raw = self.api("misystem/status")
+        uptime = uptime_of(raw)
+        return Status(
+            router=self.info(),
+            uptime_s=uptime,
+            uptime_text=format_uptime(uptime) if uptime is not None else None,
+            extra={"lan_mac": self_mac_of(raw)},
+        )
+
     def clients(self) -> list[MiClient]:
         """This node's view (on a mesh, ``merge_clients`` joins every node's). Three reads;
         ``misystem/devicelist`` too when ``xqsystem/device_list`` has no client details."""
@@ -525,3 +618,304 @@ class MiWiFi(BaseDriver):
                 )
             )
         return out
+
+
+# ── mesh health ──────────────────────────────────────────────────────────────
+# ``router mesh`` and ``router diagnose`` ask one question of a Xiaomi network: is every node
+# there, and is each doing a mesh node's job? Both call ``mesh_health``. The analysis (rows,
+# decisions, findings) is the pure package ``router_cli.mesh``; what is here is the I/O around
+# it: ``_probe`` (public GETs, plus one admin session when asked) and the kernel's ARP table.
+
+MAX_TOPOLOGY_PROBES = 8  # satellites a root names that nobody asked about
+
+TransportFactory = Callable[[str, float], Transport]
+NeighborTable = Callable[[], Mapping[str, "Neighbor"]]
+
+
+def parse_topology(topo: Any) -> Topology | None:
+    graph = topo.get("graph") if isinstance(topo, dict) else None
+    if not isinstance(graph, dict) or not graph:
+        return None
+    raw = graph.get("leafs") or graph.get("nodes")
+    leafs = [s for s in (_mesh_node(c, False) for c in raw) if s] if isinstance(raw, list) else []
+    return Topology(
+        ip=text(graph.get("ip")),
+        name=text(graph.get("name")),
+        placement=text(graph.get("locale")),
+        ssid=text(graph.get("ssid")),
+        mode=_int(graph.get("mode")),
+        clients=_int(graph.get("onlines")),
+        leafs=leafs,
+    )
+
+
+def _http_transport(host: str, timeout: float) -> Transport:
+    return HttpTransport(normalize_base(host), timeout=timeout)
+
+
+def _kernel_neighbors() -> Mapping[str, Neighbor]:
+    from ..lan import sweep
+
+    return sweep.neighbors()
+
+
+def _host_key(host: str) -> str:
+    """'http://192.168.0.20/' -> '192.168.0.20'."""
+    return host.strip().split("://", 1)[-1].rstrip("/")
+
+
+def _init_info_url(host: str) -> str:
+    return f"http://{host}{INIT_INFO}"
+
+
+def _stored_credentials(host: str) -> tuple[str, str] | None:
+    """The password stored for exactly this host as a Xiaomi login. A mesh shares one admin
+    password, but a password stored for another node is never tried here."""
+    from .. import credentials
+
+    try:
+        entry = credentials.entry(host)
+    except RouterCliError:
+        return None
+    if entry is None or (entry.driver and entry.driver != "miwifi"):
+        return None
+    user = entry.username or "admin"
+    secret = credentials.password_for(host, "miwifi", user)
+    return (user, secret) if secret else None
+
+
+def _probe(host: str, make: TransportFactory, timeout: float, login: bool) -> NodeProbe:
+    """Two public GETs (``init_info``; ``topo_graph`` once ``init_info`` proved a Xiaomi
+    router) and, when asked and a password is stored for this very node, one admin session
+    for the uptime and LAN MAC. A node that does not answer costs one request."""
+    started = time.monotonic()
+    out = NodeProbe(host=host, url=_init_info_url(host))
+    transport = make(host, timeout)
+    driver = MiWiFi(transport, None)
+    try:
+        raw = driver.init_info()
+    except NetworkError as exc:
+        out.error = exc.why or exc.what
+    except RouterCliError as exc:
+        out.state = "not-xiaomi"
+        out.error = f"{exc.what} ({exc.why})" if exc.why else exc.what
+    except http.client.HTTPException as exc:  # something that is not HTTP answered on port 80
+        out.state = "not-xiaomi"
+        out.error = f"not a usable HTTP answer ({type(exc).__name__}: {exc})"
+    else:
+        out.init = parse_init_info(raw)
+        if out.init is None:
+            out.state = "not-xiaomi"
+            out.error = "answers HTTP, but init_info has no xiaomi.router model"
+        else:
+            out.state = "online"
+            with contextlib.suppress(http.client.HTTPException):  # the topology is a bonus
+                out.topo = parse_topology(driver.topo_graph())
+            if login:
+                _session(out, transport, raw, host)
+    out.elapsed = time.monotonic() - started
+    return out
+
+
+def _session(out: NodeProbe, transport: Transport, raw: dict[str, Any], host: str) -> None:
+    creds = _stored_credentials(host)
+    if creds is None:
+        out.admin_state = "skipped"
+        return
+    pair: tuple[str, str] = creds
+    session = MiWiFi(transport, lambda: pair, init_info=raw)
+    try:
+        status = session.api("misystem/status")
+        out.lan_mac = self_mac_of(status)
+        out.uptime_s = uptime_of(status)
+        out.admin = _admin_facts(session)
+        if out.topo is None:  # firmware that keeps the node list behind the token
+            out.topo = parse_topology(session.topo_graph())
+        out.admin_state = "read"
+    except (RouterCliError, http.client.HTTPException) as exc:
+        out.admin_state = "failed"
+        out.notes.append(f"login failed: {getattr(exc, 'what', exc)}")
+    finally:
+        session.end_session()
+
+
+def _admin_facts(session: MiWiFi) -> AdminFacts:
+    """The admin-only answers that say how the node is set up: network mode, its own LAN
+    address, its DHCP server. Each is optional: a firmware without one leaves its fact unknown."""
+    return parse_admin(
+        session._optional("xqnetwork/get_netmode"),
+        session._optional("xqnetwork/lan_info"),
+        session._optional("xqnetwork/lan_dhcp"),
+    )
+
+
+def _login_hints(probes: Mapping[str, NodeProbe]) -> list[str]:
+    """One note per node that answered but has no stored login: what that left unread and
+    the command that stores one."""
+    return [
+        f"no Xiaomi admin login is stored for {p.host}: its uptime, router / access-point "
+        "setting and DHCP server were not read; store one with "
+        f"`router login --driver miwifi --host {p.host} --no-default`"
+        for p in probes.values()
+        if p.state == "online" and p.admin_state == "skipped"
+    ]
+
+
+def _probe_all(
+    hosts: Sequence[str],
+    make: TransportFactory,
+    timeout: float,
+    login: bool,
+    until: float,
+) -> dict[str, NodeProbe]:
+    """Probe every host at once; a host still silent at ``until`` (a monotonic time) is
+    unreachable. Its thread is a daemon and is abandoned, not joined: it ends with its own
+    socket timeout and must not hold the process at exit."""
+    results: dict[str, NodeProbe] = {}
+    failures: list[BaseException] = []
+    lock = threading.Lock()
+
+    def work(host: str) -> None:
+        try:
+            probe = _probe(host, make, timeout, login)
+        except BaseException as exc:  # handed to the caller, which re-raises it
+            with lock:
+                failures.append(exc)
+            return
+        with lock:
+            results[host] = probe
+
+    threads = [threading.Thread(target=work, args=(h,), daemon=True) for h in hosts]
+    for thread in threads:
+        thread.start()
+    allowed = max(0.0, until - time.monotonic())
+    for thread in threads:
+        thread.join(max(0.0, until - time.monotonic()))
+    with lock:
+        if failures:
+            raise failures[0]
+        done = dict(results)
+    silent = f"no answer in {allowed:.1f} s (timed out)"
+    return {h: done.get(h) or NodeProbe(host=h, url=_init_info_url(h), error=silent) for h in hosts}
+
+
+def _targets(known: KnownNodes, hosts: Sequence[str]) -> tuple[list[str], dict[str, str]]:
+    """The addresses to ask: every known node's, then the caller's (checked: they end up in a
+    URL), and why each was asked (``basis_of``, for the caller's addresses)."""
+    targets: list[str] = []
+    for k in known.nodes:
+        if k.ip and k.ip not in targets:
+            targets.append(k.ip)
+    basis_of: dict[str, str] = {}
+    for host in hosts:
+        key = _host_key(host)
+        if not HOST_RE.match(key):
+            raise UsageError(
+                what=f"{host!r} is not a node address",
+                why="expected an IPv4 address or a host name",
+                how="e.g. `router mesh --node 192.168.0.20`",
+            )
+        if key not in targets:
+            targets.append(key)
+            basis_of[key] = "argument"
+    return targets, basis_of
+
+
+def _topology_targets(probes: Mapping[str, NodeProbe], basis_of: dict[str, str]) -> list[str]:
+    """Satellites a reachable root lists that nobody asked about (LAN hosts, a bounded few)."""
+    extra: list[str] = []
+    for probe in probes.values():
+        if probe.state != "online" or probe.topo is None:
+            continue
+        for leaf in probe.topo.leafs:  # only a root lists satellites
+            ip = addr(leaf.get("ip"))
+            if (
+                ip
+                and ip not in probes
+                and ip not in extra
+                and is_lan_host(ip)
+                and len(extra) < MAX_TOPOLOGY_PROBES
+            ):
+                extra.append(ip)
+                basis_of[ip] = "topology"
+    return extra
+
+
+def _addr_key(ip: str | None) -> tuple[int, int, str]:
+    try:
+        return (0, int(ipaddress.ip_address(ip or "")), "")
+    except ValueError:
+        return (1, 0, ip or "")
+
+
+_ROLE_ORDER = {"root": 0, "child": 1, "unknown": 2}
+
+
+def _row_order(row: Row) -> tuple[int, tuple[int, int, str], str]:
+    n = row.node
+    return (_ROLE_ORDER[n.role], _addr_key(n.ip), n.mac or "")
+
+
+# ── the entry point ──────────────────────────────────────────────────────────
+def mesh_health(
+    *,
+    hosts: Sequence[str] = (),
+    known: KnownNodes | None = None,
+    timeout: float = 4.0,
+    budget: float | None = None,
+    login: bool = True,
+    now: float | None = None,
+    transport: TransportFactory | None = None,
+    neighbors: NeighborTable | None = None,
+) -> MeshReport:
+    """Every Xiaomi mesh node of this network: who answers, what each is, what is wrong.
+
+    Read-only and bounded. The nodes are the ones ``known`` names (default: the local
+    inventory and the stored Xiaomi logins, ``known_mesh_nodes``), the addresses in ``hosts``,
+    and every satellite a reachable root lists. Each is asked in parallel for the two public
+    answers (``init_info``, ``topo_graph``); ``timeout`` bounds one request and ``budget``
+    (default ``timeout * 6 + 1`` seconds, ``timeout * 3 + 1`` without ``login``) the whole
+    call, after which a silent node is reported unreachable.
+
+    ``login`` (default True) opens one admin session per node that has a password stored for
+    exactly that node (``router login --driver miwifi --host <node> --no-default``) and, besides
+    the public answers, reads ``uptime_s`` and the LAN MAC (``misystem/status``), the node's
+    network mode (``xqnetwork/get_netmode``), its own LAN address and DHCP server
+    (``xqnetwork/lan_info``, ``xqnetwork/lan_dhcp``) and, where the topology is not public,
+    its node list; then closes the session. The public facts stay the fallback: a node without
+    a stored login keeps them and the report's ``notes`` say which command stores one.
+    ``login=False`` never opens a session.
+
+    ``now`` (epoch seconds), ``transport`` (``(host, timeout) -> Transport``) and
+    ``neighbors`` (the ARP table: ``() -> {ip: Neighbor}``) default to the clock, HTTP and
+    the kernel; tests and callers that already hold them pass their own.
+
+    Returns a ``MeshReport`` (``router_cli.mesh.model``): ``.nodes`` (``MeshNode``, roots
+    first) and ``.findings`` (``MeshFinding``: ``code``, ``severity`` critical|warning|info,
+    ``title``, ``evidence``, ``confidence`` CONFIRMED|INFERRED, ``next_check``, ``nodes``; most
+    urgent first). An unreachable node is a row with ``state="unreachable"`` and a finding,
+    never an exception. A network with no Xiaomi node known returns an empty report.
+    """
+    t_now = time.time() if now is None else now
+    inventory = known if known is not None else known_mesh_nodes(now=t_now)
+    make = transport or _http_transport
+    until = time.monotonic() + (budget if budget is not None else timeout * (6 if login else 3) + 1)
+    targets, basis_of = _targets(inventory, hosts)
+    probes = _probe_all(targets, make, timeout, login, until)
+    probes.update(_probe_all(_topology_targets(probes, basis_of), make, timeout, login, until))
+    # read after the probes: connecting to a dead address is what makes the kernel record it
+    table = (neighbors or _kernel_neighbors)() if probes else {}
+    rows = build_rows(inventory, probes, basis_of, table, t_now)
+    list_satellites(rows)
+    from ..config import default_gateway
+
+    findings = assess(rows, inventory, default_gateway() or None, t_now)
+    rows.sort(key=_row_order)
+    return MeshReport(
+        generated_at=iso(t_now),
+        nodes=[row.node for row in rows],
+        findings=findings,
+        inventory_last_discover=inventory.last_discover,
+        inventory_last_poll=inventory.last_poll,
+        notes=[*inventory.notes, *_login_hints(probes)],
+    )

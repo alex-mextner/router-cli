@@ -47,6 +47,11 @@ def test_every_command_has_help(capsys: pytest.CaptureFixture[str]) -> None:
     capsys.readouterr()
 
 
+def test_every_command_is_in_a_help_group_and_every_group_entry_is_a_command() -> None:
+    grouped = {name for _, names in cli._GROUPS for name in names}
+    assert grouped == set(cli._discover())  # nothing under "other:", nothing stale
+
+
 def test_drivers_json(capsys: pytest.CaptureFixture[str]) -> None:
     code, out = run(capsys, "drivers", "--json")
     data = json.loads(out)

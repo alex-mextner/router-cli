@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import base64
 import http.server
+import io
+import json
 import urllib.parse
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,7 +17,9 @@ from helpers import creds
 from huawei_fakes import PAGES, fixture, login_page
 from loopback import serving
 
+from router_cli import cli, credentials
 from router_cli._errors import NotLoggedInError
+from router_cli.commands import doctor
 from router_cli.drivers.huawei_hg8xxx import HuaweiHG8xxx
 from router_cli.http import HttpTransport
 
@@ -165,3 +170,50 @@ def test_a_session_the_gateway_dropped_is_replaced(gateway: tuple[str, State]) -
     state.sid = None  # the gateway forgot the session; its pages answer HTTP 403
     assert driver.info().model == "HG8145X6-6Te"
     assert sum(1 for m, p, _, _ in state.seen if p == "/login.cgi") == 2
+
+
+def test_the_owners_sequence_over_real_http(
+    gateway: tuple[str, State],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """login, doctor, status, uptime: the commands the owner is told to run, through urllib and
+    the cookie jar against the loopback gateway; credentials.json is the only link between them."""
+    base, state = gateway
+    monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("ROUTER_CLI_DB", str(tmp_path / "inv.sqlite3"))
+    monkeypatch.setattr(doctor, "default_gateway", lambda: "")
+    host = base.removeprefix("http://")
+
+    def run(*argv: str) -> dict[str, Any]:
+        assert cli.main([*argv, "--host", base, "--json"]) == 0, argv
+        return json.loads(capsys.readouterr().out)  # type: ignore[no-any-return]
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("secret\n"))
+    login = run("login", "--driver", "huawei_hg8xxx", "--user", "root", "--password-stdin")
+    assert (login["host"], login["driver"], login["replaced"]) == (host, "huawei_hg8xxx", None)
+    assert oct((tmp_path / "cfg" / "credentials.json").stat().st_mode & 0o777) == "0o600"
+    saved = credentials.entry(host)
+    assert saved is not None and (saved.driver, saved.username) == ("huawei_hg8xxx", "root")
+    assert state.sid is None  # the login that proved the password was closed again
+
+    report = run("doctor")
+    assert report["ok"] is True
+    status = run("status")
+    assert status["router"]["model"] == "HG8145X6-6Te" and status["uptime_s"] == 93784
+    assert status["extra"]["optical"]["rx_dbm"] == -21.48
+    reading = run("uptime", "--record")
+    assert (reading["uptime_s"], reading["recorded"]) == (93784, True)
+
+    posts = [p.split("?")[0] for m, p, _, _ in state.seen if m == "POST"]
+    assert set(posts) <= {
+        "/asp/GetRandCount.asp",
+        "/login.cgi",
+        "/html/ssmp/common/GetRandToken.asp",
+        "/logout.cgi",
+        "/html/bbsp/common/getwanlist.asp",
+        "/html/amp/wlaninfo/getassociateddeviceinfo.asp",
+    }
+    assert posts.count("/login.cgi") == posts.count("/logout.cgi") == 4  # every one closed again
+    assert state.sid is None

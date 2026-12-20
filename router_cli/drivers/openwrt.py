@@ -43,6 +43,7 @@ from ..models import (
     RouterInfo,
     Status,
     WanInfo,
+    format_uptime,
     is_mac,
     normalize_mac,
     validate_ipv4,
@@ -247,16 +248,19 @@ class OpenWrt(BaseDriver):
     def status(self) -> Status:
         info = self.info()
         sysinfo = self.call("system", "info")
-        uptime = int(sysinfo.get("uptime", 0)) if isinstance(sysinfo, dict) else None
+        uptime = _uptime_of(sysinfo)
         wan, lan_ip = self._interfaces()
         return Status(
             router=info,
             uptime_s=uptime,
-            uptime_text=_human_uptime(uptime) if uptime is not None else None,
+            uptime_text=format_uptime(uptime) if uptime is not None else None,
             wan=wan,
             lan_ip=lan_ip,
             extra={"load": sysinfo.get("load"), "memory": sysinfo.get("memory")},
         )
+
+    def uptime_s(self) -> int | None:
+        return _uptime_of(self.call("system", "info"))
 
     def _interfaces(self) -> tuple[WanInfo, str | None]:
         dump = self.call("network.interface", "dump")
@@ -655,8 +659,8 @@ def _expiry(value: Any) -> str | None:
     return None
 
 
-def _human_uptime(seconds: int) -> str:
-    d, rem = divmod(seconds, 86400)
-    h, rem = divmod(rem, 3600)
-    m, s = divmod(rem, 60)
-    return f"{d} days {h:02d}h:{m:02d}m:{s:02d}s"
+def _uptime_of(sysinfo: Any) -> int | None:
+    """``uptime`` of ubus ``system info`` in seconds; None when the answer has none (a router
+    that does not say is not one that just booted)."""
+    value = sysinfo.get("uptime") if isinstance(sysinfo, dict) else None
+    return int(value) if isinstance(value, (int, float)) and value >= 0 else None

@@ -330,6 +330,52 @@ def test_a_bad_password_is_tried_exactly_once() -> None:
         assert "wrong" not in text and "d3Jvbmc=" not in text  # the password is never echoed
 
 
+def test_a_rejection_the_gateway_did_not_count_says_it_may_not_be_a_wrong_password() -> None:
+    """A wrong password moves the page's bad-attempt counter. A login that set no cookie and
+    moved nothing is a firmware answering differently from the documented flow."""
+    fake = HuaweiFake(answers_differently=True)
+    with pytest.raises(NotLoggedInError) as exc:
+        driver_for(fake).login("root", "secret")  # the right password
+    assert "0 of 3 bad attempts" in exc.value.why
+    assert "the count did not move, so this may not be a wrong password" in exc.value.why
+    assert (
+        "answers a login differently" in exc.value.how and "router detect --json" in exc.value.how
+    )
+    assert fake.logins == 1  # still tried once
+    counted = HuaweiFake()
+    with pytest.raises(NotLoggedInError) as wrong:
+        driver_for(counted, password="wrong").login("root", "wrong")
+    assert "did not move" not in wrong.value.why and "differently" not in wrong.value.how
+
+
+def test_the_preflight_reads_the_login_page_and_sends_nothing_else() -> None:
+    fake = HuaweiFake(bad_attempts=1)
+    note = driver_for(fake).preflight()
+    assert note == (
+        "Huawei HG8145X6-6Te: the gateway locks its login after 3 bad attempts (1 so far); "
+        "router-cli sends your password once and never retries"
+    )
+    assert fake.gets == ["/"] and not fake.sent and fake.logins == 0
+
+
+@pytest.mark.parametrize(
+    ("fake", "error", "words"),
+    [
+        (HuaweiFake(bad_attempts=3, lock_left_s=60), NotLoggedInError, "locked"),
+        (HuaweiFake(bad_attempts=2), NotLoggedInError, "nearly locked"),
+        (HuaweiFake(encrypted=True), UnsupportedError, "encrypted login"),
+    ],
+    ids=["locked", "last-spare-attempt", "login-flow-not-spoken"],
+)
+def test_the_preflight_refuses_what_login_would_refuse(
+    fake: HuaweiFake, error: type[Exception], words: str
+) -> None:
+    with pytest.raises(error) as exc:
+        driver_for(fake).preflight()
+    assert words in str(exc.value)
+    assert not fake.sent  # not even a token request
+
+
 def test_the_last_spare_attempt_is_not_spent() -> None:
     """Two bad attempts are on record: one more failure locks the web UI for the owner too."""
     fake = HuaweiFake(bad_attempts=2)
@@ -435,7 +481,7 @@ def test_info_and_status() -> None:
         "SYNTH.A",
     )
     status = driver.status()
-    assert (status.uptime_s, status.uptime_text) == (93784, "1d 2h 3m")
+    assert (status.uptime_s, status.uptime_text) == (93784, "1 days 02h:03m:04s")
     assert status.lan_ip == "192.168.0.1"
     assert status.wan is not None
     assert (status.wan.ipv4, status.wan.netmask, status.wan.gateway) == (

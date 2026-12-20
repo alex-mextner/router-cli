@@ -16,7 +16,7 @@ from huawei_fakes import HuaweiFake
 
 from router_cli import cli, credentials
 from router_cli.commands import _common, doctor
-from router_cli.commands.doctor import judge_driver
+from router_cli.commands._common import judge_driver
 from router_cli.inventory import Inventory, Sighting, from_epoch
 from router_cli.lan.sweep import Neighbor
 from router_cli.models import RouterInfo
@@ -242,6 +242,29 @@ def test_an_old_recorded_swap_is_history_not_a_warning(
     _, data = run_doctor(capsys)
     gateway = row(data, "gateway")
     assert gateway["ok"] is None and "already recorded" in gateway["detail"]
+
+
+def test_the_gateway_row_goes_quiet_once_the_new_router_has_been_polled(
+    lan: Lan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The owner's sequence: `router login` (the credentials), `router discover` (the new MAC
+    is the latest gateway sighting), then the first poll of the new box."""
+    day = 86400
+    remember_the_old_ubee(lan, at=from_epoch(time.time() - 4 * day))
+    credentials.store(GATEWAY, "huawei_hg8xxx", "root", "secret")
+    with Inventory(lan.db) as inv:
+        sighting = Sighting(NEW_HUAWEI, GATEWAY, facts={"net": {"gateway": 1}})
+        inv.record_discovery([sighting], at=from_epoch(time.time() - 3600))
+    _, data = run_doctor(capsys)
+    gateway = row(data, "gateway")
+    assert gateway["ok"] is None and "already recorded" in gateway["detail"]
+    assert "router inventory update" in gateway["fix"] and "re-run" not in gateway["fix"]
+    with Inventory(lan.db) as inv:  # the hourly timer (or `router inventory update`) ran
+        info = RouterInfo("huawei_hg8xxx", GATEWAY, "HG8145X6-6Te", "Huawei")
+        inv.record_poll(info, [], None, at=from_epoch(time.time() - 60))
+    _, data = run_doctor(capsys)
+    gateway = row(data, "gateway")
+    assert gateway["ok"] is True and gateway["fix"] == "" and NEW_HUAWEI in gateway["detail"]
 
 
 def test_no_gateway_row_without_anything_to_compare_or_for_another_host(

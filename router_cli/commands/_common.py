@@ -11,10 +11,11 @@ import json
 import os
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from .. import credentials, drivers
-from .._errors import ConfirmationRequired, UsageError
+from .._errors import ConfirmationRequired, RouterCliError, RouterError, UsageError
 from ..config import default_gateway
 from ..drivers.base import BaseDriver, WritePlan, execute
 from ..http import HttpTransport, normalize_base, render_requests
@@ -26,6 +27,17 @@ DEFAULT_USERS = {
     "miwifi": "admin",
     "huawei_hg8xxx": "root",
 }
+
+
+DRIVER_MISMATCH_NOTE = (
+    "exit 10: the driver named for the host (--driver, ROUTER_CLI_DRIVER, credentials.json)\n"
+    "is not the one that answers (run `router doctor`; the fix is the `router login` it names)"
+)
+
+
+def driver_epilog(epilog: str | None = None) -> str:
+    """``epilog`` followed by the exit code every command that opens a driver can end in."""
+    return f"{epilog}\n\n{DRIVER_MISMATCH_NOTE}" if epilog else DRIVER_MISMATCH_NOTE
 
 
 def parser(prog: str, summary: str, epilog: str | None = None) -> argparse.ArgumentParser:
@@ -59,16 +71,29 @@ def add_session_arg(g: argparse._ActionsContainer) -> None:
 # ── session hygiene ──────────────────────────────────────────────────────────
 # Every driver a command opens is remembered here; the dispatcher calls end_sessions()
 # when the command ends (also on error), which logs out of any admin session a driver had
-# to open — unless --keep-session / ROUTER_CLI_KEEP_SESSION asked otherwise.
-_OPENED: list[BaseDriver] = []
+# to open — unless --keep-session / ROUTER_CLI_KEEP_SESSION asked otherwise. The same record
+# is what explain_failure() looks at when the command failed.
+@dataclass(frozen=True)
+class _Opened:
+    driver: BaseDriver
+    # (driver, where it was named): "--driver", "ROUTER_CLI_DRIVER" or "credentials.json";
+    # None when auto-detection chose it
+    configured: tuple[str, str] | None
+
+
+_OPENED: list[_Opened] = []
 _KEEP_SESSION = False
 
 
-def track(driver: BaseDriver, args: argparse.Namespace | None = None) -> BaseDriver:
+def track(
+    driver: BaseDriver,
+    args: argparse.Namespace | None = None,
+    configured: tuple[str, str] | None = None,
+) -> BaseDriver:
     global _KEEP_SESSION
     if args is not None and getattr(args, "keep_session", False):
         _KEEP_SESSION = True
-    _OPENED.append(driver)
+    _OPENED.append(_Opened(driver, configured))
     return driver
 
 
@@ -83,10 +108,10 @@ def end_sessions() -> list[str]:
     try:
         if keep_session_requested():
             return closed
-        for driver in _OPENED:
+        for opened in _OPENED:
             try:
-                if driver.end_session():
-                    closed.append(driver.bare_host)
+                if opened.driver.end_session():
+                    closed.append(opened.driver.bare_host)
             except Exception:  # logging out is best effort, never a failure
                 continue
         return closed
@@ -141,10 +166,8 @@ def configured_driver(args: argparse.Namespace, base_url: str) -> tuple[str, str
     return None
 
 
-def resolve_driver_name(args: argparse.Namespace, base_url: str, transport: HttpTransport) -> str:
-    configured = configured_driver(args, base_url)
-    if configured:
-        return configured[0]
+def detect_driver(base_url: str, transport: HttpTransport) -> str:
+    """The driver whose GET-only probe recognises the host (nothing configured names one)."""
     found = drivers.detect(transport)
     if found is None:
         raise UsageError(
@@ -170,7 +193,8 @@ def resolve_user(args: argparse.Namespace, base_url: str, driver: str) -> str:
 def open_driver(args: argparse.Namespace) -> BaseDriver:
     base = resolve_host(args)
     transport = HttpTransport(base, timeout=float(getattr(args, "timeout", 8.0) or 8.0))
-    name = resolve_driver_name(args, base, transport)
+    configured = configured_driver(args, base)
+    name = configured[0] if configured else detect_driver(base, transport)
     cls = drivers.get(name)
     user = resolve_user(args, base, name)
 
@@ -178,7 +202,96 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
         secret = credentials.password_for(base, name, user)
         return (user, secret) if secret else None
 
-    return track(cls(transport, creds), args)
+    return track(cls(transport, creds), args, configured)
+
+
+# ── a named driver that is not what answers ──────────────────────────────────
+@dataclass(frozen=True)
+class DriverVerdict:
+    """What to conclude about the driver for a host."""
+
+    name: str | None  # the driver the work goes on with; None: stop here
+    ok: bool | None
+    detail: str
+    fix: str
+
+
+def judge_driver(
+    host: str,
+    configured: tuple[str, str] | None,
+    found: tuple[str, str] | None,
+    swapped: bool,
+) -> DriverVerdict:
+    """Decide between the driver CONFIGURED for ``host`` (name, where it was set: --driver,
+    ROUTER_CLI_DRIVER or credentials.json) and the one whose GET-only probe FOUND the host
+    (name, model). A configured driver that is not the one that recognises the host is never
+    run against it: its pages answer HTTP 403 and its login can lock the real device."""
+    if found is None:
+        if configured is None:
+            return DriverVerdict(
+                None,
+                False,
+                f"could not tell which router {host} is: no driver recognised it (GET-only probes)",
+                "pass --driver (see `router drivers`)",
+            )
+        return DriverVerdict(configured[0], True, f"{configured[0]} (not auto-detected)", "")
+    name, model = found
+    if configured is None or configured[0] == name:
+        return DriverVerdict(name, True, f"{name} (detected {model})", "")
+    label = f"{drivers.get(name).vendor} {model}".strip()
+    wrong, source = configured
+    set_by = {"credentials.json": "saved for this host in credentials.json"}.get(
+        source, f"set by {source}"
+    )
+    detail = f"{wrong} is {set_by}, but {host} is a {label} (driver {name})" + (
+        " — the gateway behind this address was replaced (see gateway)" if swapped else ""
+    )
+    detect = f"`router detect --host {host}` shows what answers"
+    if source == "credentials.json":
+        user = DEFAULT_USERS.get(name, "admin")
+        fix = (
+            f"run `router login --driver {name} --host {host} --user {user}` (credentials.json "
+            f"holds one entry per host and this one is for the previous device); {detect}"
+        )
+    elif source == "--driver":
+        fix = f"drop --driver to auto-detect, or use --driver {name}; {detect}"
+    else:
+        fix = f"unset {source}, or set it to {name}; {detect}"
+    return DriverVerdict(None, False, detail, fix)
+
+
+def explain_failure(error: RouterCliError) -> RouterCliError | None:
+    """The diagnosis to show instead of ``error`` (the dispatcher calls this when a command
+    failed), or None to show ``error`` as it is.
+
+    A driver NAMED for a host — ``--driver``, ``ROUTER_CLI_DRIVER``, or the entry saved in
+    credentials.json — is a driver somebody chose earlier, and after a gateway swap it is the
+    old device's: its pages answer HTTP 403 and the bare error says nothing of why. When the
+    router answered but the command could not use the answer, look at the host the way
+    ``router doctor`` does (GET-only probes) and, if another driver recognises it, say what
+    ``doctor`` says: the mismatch and the ``router login`` that fixes it.
+
+    Only an answer the driver could not use (``RouterError``) is looked into: a host that did
+    not answer (``NetworkError``) is not a wrong driver, and a driver that never asked for
+    anything (``NotLoggedInError``) has sent nothing worth a second look."""
+    if not isinstance(error, RouterError):
+        return None
+    for opened in reversed(_OPENED):
+        if opened.configured is None:
+            continue
+        try:
+            found = drivers.detect(opened.driver.transport)
+        except RouterCliError:
+            return None  # it stopped answering since: the original error says what happened
+        verdict = judge_driver(opened.driver.bare_host, opened.configured, found, swapped=False)
+        if verdict.name is not None:
+            return None  # the driver is the one that answers: the failure is something else
+        return RouterError(
+            what=verdict.detail,
+            why=f"the command failed with: {error.what}",
+            how=verdict.fix,
+        )
+    return None
 
 
 # ── output ───────────────────────────────────────────────────────────────────

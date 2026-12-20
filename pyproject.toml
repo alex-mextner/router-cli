@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "router-cli"
 version = "0.1.0"
-description = "The home router from the command line: devices, leases, static IPs, Wi-Fi, port forwarding, firewall, DOCSIS status and a device inventory with web-UI discovery — for Ubee EVW32C cable gateways and OpenWrt, with --json for agents and --dry-run for every write."
+description = "The home router from the command line: devices, leases, static IPs, Wi-Fi, port forwarding, firewall, DOCSIS status, uptime, a mesh health check, a network diagnosis and a device inventory with web-UI discovery — for Ubee EVW32C cable gateways, OpenWrt, Xiaomi mesh systems and Huawei GPON ONT gateways, with --json for agents and --dry-run for every write."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Alex Mextner" }]
-keywords = ["router", "cli", "ubee", "openwrt", "home-assistant", "dhcp", "agent-tool"]
+keywords = ["router", "cli", "ubee", "openwrt", "xiaomi", "huawei", "home-assistant", "dhcp", "agent-tool"]
 
 # ZERO required third-party runtime deps. HTTP is urllib, HTML is html.parser, storage is
 # sqlite3, the keyring is the OS's own tool (secret-tool / security / advapi32). The tool

@@ -1,4 +1,4 @@
-"""router-cli — the home router from the command line (Ubee EVW32C, OpenWrt)."""
+"""router-cli — the home router from the command line (Ubee EVW32C, OpenWrt, Xiaomi, Huawei)."""
 
 from __future__ import annotations
 

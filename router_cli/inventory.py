@@ -11,7 +11,9 @@ Per MAC it tracks first/last seen, whether it is online, every IP and name it ha
 interface, its static lease, the OUI vendor, whether the MAC is randomised, local aliases
 (name/icon), the HTTP(S) services ``router scan`` found (with their health), what discovery
 learned (``discovery``), how it is connected (``links``), presence samples (``presence``,
-one row per device per sweep) and traffic counters (``traffic``).
+one row per device per sweep) and traffic counters (``traffic``). Beside the devices it keeps
+the routers' own uptime (``uptimes``: one reading per router poll, more from ``router uptime
+--record``), from which :mod:`router_cli.uptime` tells when a router restarted.
 
 ONLINE
     A sweep of the LAN is ground truth: once ``router discover`` runs (every 5 minutes from a
@@ -90,6 +92,7 @@ from typing import Any
 from . import fingerprint, icons, oui
 from .config import db_path
 from .models import Device, Reservation, RouterInfo, is_random_mac, normalize_mac
+from .uptime import Reading
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -147,6 +150,9 @@ CREATE TABLE IF NOT EXISTS traffic (
     mac TEXT NOT NULL, t INTEGER NOT NULL, rx_bytes INTEGER, tx_bytes INTEGER,
     rx_rate REAL, tx_rate REAL, source TEXT, PRIMARY KEY (mac, t)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS uptimes (
+    host TEXT NOT NULL, t INTEGER NOT NULL, uptime_s INTEGER NOT NULL, PRIMARY KEY (host, t)
+) WITHOUT ROWID;
 """
 # Columns added after the first release (created by _migrate on older databases).
 SERVICE_COLUMNS = {
@@ -163,6 +169,7 @@ GRACE_S = 660  # a device missing from a single 5-minute sweep is still online
 DISCOVER_FRESH_S = 1200  # a sweep this recent makes sweeps (not router polls) the truth
 KEEP_PRESENCE_S = 120 * 86400
 KEEP_TRAFFIC_S = 60 * 86400
+KEEP_UPTIME_S = 400 * 86400  # one reading an hour is 9 000 rows a year: keep over a year
 MAX_EVIDENCE = 8
 
 
@@ -809,6 +816,25 @@ class Inventory:
             return GatewayChange(now, vendor, history[0], recorded=False)
         older = next((g for g in history[1:] if not _same_box(now, g.mac)), None)
         return GatewayChange(now, vendor, older, recorded=True) if older else None
+
+    def record_uptime(self, host: str, uptime_s: int, at: str | None = None) -> None:
+        """Remember that ``host`` said it had been up ``uptime_s`` seconds at ``at`` (default:
+        now). Readings of one router tell its restarts: see :mod:`router_cli.uptime`."""
+        t = to_epoch(at or now_iso())
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO uptimes(host, t, uptime_s) VALUES (?, ?, ?)",
+                (host, t, uptime_s),
+            )
+            self.db.execute("DELETE FROM uptimes WHERE t < ?", (t - KEEP_UPTIME_S,))
+
+    def uptime_readings(self, host: str, since: datetime | None = None) -> list[Reading]:
+        """The readings kept for ``host`` (from ``since`` on), oldest first."""
+        floor = int(since.timestamp()) if since else 0
+        rows = self.db.execute(
+            "SELECT t, uptime_s FROM uptimes WHERE host = ? AND t >= ? ORDER BY t", (host, floor)
+        )
+        return [Reading(datetime.fromtimestamp(r["t"], UTC), int(r["uptime_s"])) for r in rows]
 
     def protected_ips(self) -> set[str]:
         """Addresses no scan / probe may touch: the gateway and its other interfaces."""

@@ -43,6 +43,9 @@ THE LOCKOUT
     credentials on a timer it would otherwise lock the owner out of the box every few
     minutes. A successful login (in a browser, say) is assumed to clear the counter, as the
     login page's own messages imply; that is not verified on this firmware.
+    ``preflight`` (what ``router login`` runs before it asks for the password) reads that
+    state with one GET and applies the same refusals, so a password is never typed for a login
+    that would not be sent.
 
 WHAT IT CANNOT DO
     Writes: there are none (no ``WritePlan`` is ever returned). Some firmware binds the login
@@ -70,6 +73,7 @@ from ..models import (
     RouterInfo,
     Status,
     WanInfo,
+    format_uptime,
     is_ipv4,
     is_mac,
     normalize_mac,
@@ -368,10 +372,10 @@ def _network(row: dict[str, str]) -> dict[str, Any]:
     }
 
 
-def _uptime_text(seconds: int) -> str:
-    days, rest = divmod(seconds, 86400)
-    hours, rest = divmod(rest, 3600)
-    return f"{days}d {hours}h {rest // 60}m" if days else f"{hours}h {rest // 60}m"
+def _dev_uptime(page: str) -> int | None:
+    """``dev_uptime`` of the device-information page: seconds since the ONT booted."""
+    found = re.search(r"dev_uptime\s*=\s*'(\d+)'", page)
+    return int(found.group(1)) if found else None
 
 
 class HuaweiHG8xxx(BaseDriver):
@@ -480,8 +484,9 @@ class HuaweiHG8xxx(BaseDriver):
             )
         )
 
-    def login(self, user: str, password: str) -> None:
-        page = self._login_page()
+    def _check_login_page(self, page: LoginPage) -> None:
+        """Refuse a login that cannot work (a flow router-cli does not speak, a lock) or that
+        would risk the lockout (the last spare attempt). Raises; returns nothing."""
         reason = page.unsupported_flow
         if reason:
             raise UnsupportedError(
@@ -503,6 +508,19 @@ class HuaweiHG8xxx(BaseDriver):
                 "one more failure would lock the web UI for everyone",
                 how="log in once in a browser (that resets the counter), then `router login`",
             )
+
+    def preflight(self) -> str | None:
+        page = self._login_page()
+        self._check_login_page(page)
+        return (
+            f"{self.vendor} {page.model or 'ONT'}: the gateway locks its login after "
+            f"{page.attempt_limit} bad attempts ({page.bad_attempts} so far); router-cli sends "
+            "your password once and never retries"
+        )
+
+    def login(self, user: str, password: str) -> None:
+        page = self._login_page()
+        self._check_login_page(page)
         self._jar().clear()
         token = self._token()
         self._seed_cookie(page.language)
@@ -530,7 +548,7 @@ class HuaweiHG8xxx(BaseDriver):
                 "login token to one TCP connection cannot be used from here",
             ) from exc
         if self._session_cookie() is None:
-            raise self._rejected()
+            raise self._rejected(page)
         self._opened_session = True
 
     def _token(self) -> str:
@@ -546,25 +564,33 @@ class HuaweiHG8xxx(BaseDriver):
             )
         return token
 
-    def _rejected(self) -> RouterCliError:
+    def _rejected(self, before: LoginPage) -> RouterCliError:
+        """The error for a login that set no session cookie, from what the login page says now
+        (``before`` is what it said when the login started)."""
+        how = (
+            "check the user name and password (the device label, or your ISP's); router-cli "
+            "does not retry"
+        )
         try:
             after = self._login_page()
         except RouterCliError:
             return NotLoggedInError(
                 what="the Huawei gateway rejected the login",
                 why="it set no session cookie",
-                how="check the user name and password; router-cli does not retry",
+                how=how,
             )
         if after.locked:
             why = f"it is now locked for {after.lock_left_s} s ({after.bad_attempts} bad attempts)"
         else:
             why = f"{after.bad_attempts} of {after.attempt_limit} bad attempts before it locks"
-        return NotLoggedInError(
-            what="the Huawei gateway rejected the login",
-            why=why,
-            how="check the user name and password (the device label, or your ISP's); "
-            "router-cli does not retry",
-        )
+        if not after.locked and after.bad_attempts == before.bad_attempts:
+            # a wrong password is counted; this one was not, so it may not have been one
+            why += "; the count did not move, so this may not be a wrong password"
+            how += (
+                ". If the password is right, this firmware answers a login differently from the "
+                "documented HG8145 flow: report the model (`router detect --json`)"
+            )
+        return NotLoggedInError(what="the Huawei gateway rejected the login", why=why, how=how)
 
     def session_active(self) -> bool:
         return self._session_cookie() is not None
@@ -651,11 +677,13 @@ class HuaweiHG8xxx(BaseDriver):
             hardware=pick(rows, "HardwareVersion"),
             serial=pick(rows, "SerialNumber"),
         )
-        uptime = re.search(r"dev_uptime\s*=\s*'(\d+)'", text)
-        return info, int(uptime.group(1)) if uptime else None
+        return info, _dev_uptime(text)
 
     def info(self) -> RouterInfo:
         return self._device_info()[0]
+
+    def uptime_s(self) -> int | None:
+        return _dev_uptime(self._read(DEVICE_INFO))
 
     def status(self) -> Status:
         info, uptime = self._device_info()
@@ -681,7 +709,7 @@ class HuaweiHG8xxx(BaseDriver):
         return Status(
             router=info,
             uptime_s=uptime,
-            uptime_text=_uptime_text(uptime) if uptime is not None else None,
+            uptime_text=format_uptime(uptime) if uptime is not None else None,
             wan=_internet_wan(connections) if connections else None,
             lan_ip=lan["ip"] if lan else None,
             extra=extra,

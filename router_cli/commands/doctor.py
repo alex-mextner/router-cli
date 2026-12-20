@@ -53,7 +53,8 @@ findings (a mark per check, `fix:` says what to run):
            it is not run against the host, and the fix names the `router login` to run.
   gateway  the default gateway's MAC (ARP table) against the inventory's history of
            gateways: a new MAC / vendor means the router was replaced (`router discover`
-           records it). Only for the host that is the default gateway.
+           records it, `router inventory update` polls the new box; the row stays a note
+           until both have happened). Only for the host that is the default gateway.
 
 exit codes: 0 all fine, 7 not reachable or no driver recognises the host, 8 no usable admin
 session, 10 the configured driver is not the one that answers
@@ -136,60 +137,6 @@ def _report(checks: list[dict[str, Any]], code: int, as_json: bool) -> None:
             print(f"      fix: {c['fix']}")
 
 
-@dataclass(frozen=True)
-class DriverVerdict:
-    """What doctor concludes about the driver for a host."""
-
-    name: str | None  # the driver the remaining checks run with; None: stop here
-    ok: bool | None
-    detail: str
-    fix: str
-
-
-def judge_driver(
-    host: str,
-    configured: tuple[str, str] | None,
-    found: tuple[str, str] | None,
-    swapped: bool,
-) -> DriverVerdict:
-    """Decide between the driver CONFIGURED for ``host`` (name, where it was set: --driver,
-    ROUTER_CLI_DRIVER or credentials.json) and the one whose GET-only probe FOUND the host
-    (name, model). A configured driver that is not the one that recognises the host is never
-    run against it: its pages answer HTTP 403 and its login can lock the real device."""
-    if found is None:
-        if configured is None:
-            return DriverVerdict(
-                None,
-                False,
-                f"could not tell which router {host} is: no driver recognised it (GET-only probes)",
-                "pass --driver (see `router drivers`)",
-            )
-        return DriverVerdict(configured[0], True, f"{configured[0]} (not auto-detected)", "")
-    name, model = found
-    if configured is None or configured[0] == name:
-        return DriverVerdict(name, True, f"{name} (detected {model})", "")
-    label = f"{drivers.get(name).vendor} {model}".strip()
-    wrong, source = configured
-    set_by = {"credentials.json": "saved for this host in credentials.json"}.get(
-        source, f"set by {source}"
-    )
-    detail = f"{wrong} is {set_by}, but {host} is a {label} (driver {name})" + (
-        " — the gateway behind this address was replaced (see gateway)" if swapped else ""
-    )
-    detect = f"`router detect --host {host}` shows what answers"
-    if source == "credentials.json":
-        user = C.DEFAULT_USERS.get(name, "admin")
-        fix = (
-            f"run `router login --driver {name} --host {host} --user {user}` (credentials.json "
-            f"holds one entry per host and this one is for the previous device); {detect}"
-        )
-    elif source == "--driver":
-        fix = f"drop --driver to auto-detect, or use --driver {name}; {detect}"
-    else:
-        fix = f"unset {source}, or set it to {name}; {detect}"
-    return DriverVerdict(None, False, detail, fix)
-
-
 _Row = tuple[bool | None, str, str]  # (ok, detail, fix) of one doctor row
 
 
@@ -236,7 +183,9 @@ def gateway_state(host: str) -> GatewayState | None:
     return GatewayState(gateway, mac, vendor, history, change, polled_driver, polled, polled_at)
 
 
-def _judge_mac_swap(state: GatewayState, change: GatewayChange, now: float) -> _Row:
+def _judge_mac_swap(
+    state: GatewayState, change: GatewayChange, now: float, found: tuple[str, str] | None
+) -> _Row:
     here = f"{state.mac} ({state.vendor or 'unknown vendor'})"
     before = f"{change.previous.mac} ({change.previous.vendor or 'unknown vendor'})"
     polled = f" (last router poll: {state.polled})" if state.polled else ""
@@ -255,9 +204,14 @@ def _judge_mac_swap(state: GatewayState, change: GatewayChange, now: float) -> _
         age_days = (now - to_epoch(change.previous.last_seen)) / 86400
     except ValueError:
         age_days = 0.0
-    if age_days > SWAP_NEWS_DAYS:
-        return True, detail, ""
-    return None, detail, "re-run `router login` for the new device (see driver)"
+    if age_days > SWAP_NEWS_DAYS or (found and state.polled_driver == found[0]):
+        return True, detail, ""  # history, or the new router has been polled: nothing left to do
+    return (
+        None,
+        detail,
+        "run `router inventory update` so the inventory polls the new router (`router login` "
+        "for it first, if the credentials row says so)",
+    )
 
 
 def _judge_poll(state: GatewayState, found: tuple[str, str]) -> _Row:
@@ -283,7 +237,7 @@ def judge_gateway(
     history (True). Two signals: the gateway's MAC against the history of gateway MACs, and
     the driver that recognises the host against the driver of the inventory's last poll."""
     if state.change is not None:
-        return _judge_mac_swap(state, state.change, now)
+        return _judge_mac_swap(state, state.change, now, found)
     if found and state.polled_driver and state.polled_driver != found[0]:
         return _judge_poll(state, found)
     if state.mac and state.history:
@@ -322,7 +276,7 @@ def _driver_checks(
     except RouterCliError as exc:  # a driver name this version does not know
         check("router", "driver", False, exc.what, exc.how)
         return EXIT_NETWORK
-    verdict = judge_driver(host, configured, found, swapped=bool(gateway and gateway[0] is None))
+    verdict = C.judge_driver(host, configured, found, swapped=bool(gateway and gateway[0] is None))
     check("router", "driver", verdict.ok, verdict.detail, verdict.fix)
     if gateway:
         check("router", "gateway", *gateway)

@@ -37,6 +37,42 @@ router completion fish > ~/.config/fish/completions/router.fish
 Completion covers commands, verbs, flags and their choices, and device names, MACs and IPs
 from the local inventory database — pressing TAB never sends anything to the router.
 
+## Setting up a new network: commands
+
+In this order, when the router or the mesh behind an address is new. Nothing here writes to a
+router; a login is sent once and never retried.
+
+```bash
+router detect --host 192.168.0.1      # GET only: which router and driver answer (no login)
+router login --driver huawei_hg8xxx --host 192.168.0.1 --user root
+router login --driver miwifi --host 192.168.0.20 --user admin --no-default
+router login --driver miwifi --host 192.168.0.13 --user admin --no-default   # once it is back
+router doctor                         # every row fine? each ✗ comes with its fix
+router discover                       # sweep the LAN: records the new gateway and the mesh nodes
+router inventory update               # the first poll of the new router
+router mesh                           # every Xiaomi node: model, ROM, mode, root/satellite, reachable
+router diagnose                       # ranked findings; reads uptimes with the logins stored above
+router uptime --days 3                # when the router booted; the restarts seen in 3 days
+router watch --for 10m                # probe gateway, internet, DNS, link; summary of outages
+```
+
+`router login` asks for the password at a hidden prompt (`--password-stdin` takes one line of
+stdin). The Huawei password is the web page's one, usually on the ONT's label. The ONT **locks
+its login after 3 bad attempts**: router-cli sends the password once and refuses to spend the
+last spare attempt. A Huawei login **ends every other session of that account**, so a browser
+on its admin pages is logged out. A Xiaomi login is stored per node address: run it for every
+node, the root too.
+
+Then the timers from `contrib/systemd`: the hourly poll is what records the router's uptime
+for `router uptime`. The units run `~/.local/bin/router`, so deploy this build there first
+(`./install.sh`):
+
+```bash
+cp contrib/systemd/router-* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now router-discover.timer router-inventory-update.timer router-scan.timer
+```
+
 ## What it actually fixes
 
 **The web UI is the only API.** Consumer gateways like the Ubee EVW32C have no API at all —
@@ -160,7 +196,8 @@ a presence sample every few minutes and its traffic counters.
 
 Two things fill it:
 
-- **`router inventory update`** polls the router (its client table and static leases). Some
+- **`router inventory update`** polls the router (its client table and static leases) and
+  remembers its uptime (`router uptime` turns those readings into restarts). Some
   gateways — the Ubee EVW32C — hang when polled often: run this hourly, not every minute.
 - **`router discover`** sweeps the LAN *from this machine* and never talks to the router's web
   server: an ICMP echo sweep with reply TTLs plus the kernel ARP table (presence), mDNS/DNS-SD
@@ -178,7 +215,8 @@ Two things fill it:
 
 ```bash
 router discover [--json] [--ha-config ~/homeassistant]    # the 5-minute sweep
-router inventory update [--resolve]      # poll the router (hourly)
+router inventory update [--resolve]      # poll the router (hourly; keeps its uptime too)
+router uptime [--days 7] [--record]      # since when is the router up; restarts seen
 router inventory list --json [--filter recent|active|all|reserved|new] [--since 24h]
                          [--no-favicons] [--all-interfaces]
 router inventory history <device> --json [--days 7] [--bucket 1h]
@@ -239,6 +277,87 @@ verify certificates of private addresses.) Even without a password, every node's
 node names used as `connection.via_name`. Without it, `connection` is a heuristic
 (`source: "heuristic"`: randomised MAC or phone/IoT category → Wi-Fi, motherboard NIC → wired,
 else unknown) and `traffic` is `null`.
+
+### Mesh health (`router mesh`)
+
+Is every Xiaomi node there, and is each doing a mesh node's job? One read-only report:
+
+```bash
+router mesh                        # a table of nodes, then ranked findings
+router mesh --json                 # the same for agents and dashboards (keys are only ever added)
+router mesh --node 192.168.0.20    # also check a node the inventory has not met
+router mesh --no-login             # public answers only: never open an admin session
+```
+
+One row per node: model, ROM, region, name, **mode** (router or access point), **role** (root or
+satellite), whether it answers, when it was last seen. A node that does not answer is a row too,
+never an error: its identity comes from the inventory (starred `*`), and the finding carries the
+evidence — the failed request, the kernel's ARP state for its address, the inventory's last
+sighting and how old the inventory itself is. A `?` marks a conclusion drawn from a heuristic
+(`wifi_ap=0` read as router mode was never captured; a satellite whose `child_router` field
+disagrees with its topology).
+
+A node is asked for its two public answers (`init_info`, `topo_graph`), plus this machine's ARP
+table and the local inventory. The nodes are the Xiaomi devices `router discover` found, the
+Xiaomi logins stored by `router login`, every `--node`, and every satellite a reachable root
+lists; a device that is only a Xiaomi OUI is never probed.
+
+**With a stored admin login the node is read from inside, too.** A node that has a password
+stored for exactly that node (never another node's) gets one admin session, closed again
+afterwards: its **uptime** and LAN MAC (`misystem/status`), the **router / access-point
+setting** (`xqnetwork/get_netmode`), the node's own **LAN address** and **DHCP server** on or
+off (`xqnetwork/lan_info`, `xqnetwork/lan_dhcp`), and its **node list** where `topo_graph` is not
+public. The public answers stay the fallback: a node without a stored login keeps them, and a
+note in the report names the command that stores one:
+
+```bash
+router login --driver miwifi --host 192.168.0.20 --no-default    # once per node; admin password
+```
+
+(The mesh shares one admin password, but a login is stored per node address and `router mesh`
+only uses the one stored for that very node: run it for every node, the root too.)
+`--no-login` never opens a session. `uptime`, `netmode`, `lan_ip` and `dhcp_server` of a node are `null` without
+one. Only `misystem/status` (uptime, LAN MAC) was captured from real firmware; the other three
+answers are the firmware family's documented shapes, parsed tolerantly (a key it cannot name is
+"unknown", never a guess), every fact printed with the `key=value` it came from, and what is
+concluded from them is `INFERRED` unless a public answer says the same.
+
+A node that does not answer costs one request, and the whole check ends within
+`6 × --timeout + 1` seconds (`3 × --timeout + 1` with `--no-login`).
+
+Findings, most urgent first, each with `evidence`, `CONFIRMED` (read from an answer) or
+`INFERRED` (concluded from what was read) and the cheapest `next_check`: a node that does not
+answer (a dead root is `critical`), a node in **router mode** — its own NAT and DHCP server on
+Xiaomi's factory subnet `192.168.31.0/24` beside the real one, so clients get a lease with no
+internet —, a bridged node whose DHCP server is on (admin session), devices the inventory saw on that factory subnet, two roots, a satellite whose root
+is gone or does not list it, a node renamed or reset since the inventory last saw it
+(placement back to `default`), a ROM change. Exit code: `0` every known node answered, `7` a
+known node did not, `5` no Xiaomi node is known.
+
+```json
+{"generated_at": "2026-12-17T20:00:00+00:00",
+ "inventory": {"last_discover": "2026-10-07T19:21:13+00:00", "last_poll": null, "age_s": 6136727},
+ "summary": {"nodes": 2, "reachable": 1, "unreachable": 1, "roots": 1, "children": 1,
+             "router_mode": 0, "findings": {"critical": 1, "warning": 2, "info": 1}},
+ "nodes": [{"ip": "192.168.0.20", "mac": "02:00:00:00:00:a1", "state": "online",
+            "reachable": true, "basis": "inventory", "identity_from": "live",
+            "model": "xiaomi.router.rd28", "hardware": "RD28", "rom": "1.0.180",
+            "region": "EU", "country": "DE", "name": "second_0002", "placement": "default",
+            "mode": "ap", "mode_confidence": "CONFIRMED",
+            "role": "child", "role_confidence": "INFERRED", "topo_mode": 3,
+            "uptime_s": null, "admin": "skipped", "netmode": null, "lan_ip": null,
+            "dhcp_server": null, "last_seen": "...", "last_seen_source": "probe", "evidence": []}],
+ "findings": [{"code": "node_unreachable", "severity": "critical|warning|info",
+               "title": "...", "evidence": ["..."], "confidence": "CONFIRMED|INFERRED",
+               "next_check": "...", "nodes": ["192.168.0.13"]}],
+ "notes": ["no Xiaomi admin login is stored for 192.168.0.20: ... `router login --driver miwifi --host 192.168.0.20 --no-default`"]}
+```
+
+`admin` is `off` (`--no-login`), `skipped` (no stored login for the node), `failed` or `read`.
+`state` is `online`, `unreachable` or `not-xiaomi` (the address answers, but not as one);
+`identity_from` is `live`, `inventory` or `guess` (only a Xiaomi OUI or a name says it is a
+node). The same check is `mesh_health()` in `router_cli/drivers/miwifi.py` for other commands
+(the analysis is the pure package `router_cli/mesh/`).
 
 ### The JSON contract
 
@@ -313,7 +432,8 @@ at 32 KiB.
 ### Timers
 
 `contrib/systemd/` has user units: `router-discover.timer` (every 5 min),
-`router-inventory-update.timer` (hourly router poll) and `router-scan.timer` (every 6 h):
+`router-inventory-update.timer` (hourly router poll, which also records the router's uptime for
+`router uptime`) and `router-scan.timer` (every 6 h):
 
 ```bash
 cp contrib/systemd/router-* ~/.config/systemd/user/
@@ -321,10 +441,34 @@ systemctl --user daemon-reload
 systemctl --user enable --now router-discover.timer router-inventory-update.timer router-scan.timer
 ```
 
+## Diagnosing a network
+
+```bash
+router diagnose                  # ranked findings: evidence, CONFIRMED/INFERRED, next check
+router diagnose --no-active      # send nothing; read the journal, the NIC and the neighbour table
+router diagnose --json           # the same, machine-readable (docs/diagnose.md)
+router watch --for 10m           # probe gateway / internet / DNS / carrier, then summarise
+router watch --summarize ~/.local/share/router-cli/watch.jsonl
+```
+
+`diagnose` finds what the router's admin pages do not: a link that drops at the same time
+every night (the other end of the cable restarts), a second DHCP server handing out leases in
+a foreign subnet (a router or mesh node in router mode), a router in factory configuration
+answering on the wire, a mesh node that is gone, a swapped gateway, loss and latency, DNS. With
+a password stored by `router login` it also reads the gateway's and the Xiaomi nodes' own
+uptime, WAN/optics state, DHCP server and Wi-Fi radios; without one it asks for nothing. The
+uptimes it reads are kept in the inventory (one that exists) with the hourly poll's, so
+`router uptime` finds the restarts in them.
+`watch` is a bounded foreground probe log (ICMP, DNS, carrier) that shows what fails together
+and whether outages recur at one time of day; it reads no device. Neither changes anything on
+the network. See [docs/diagnose.md](docs/diagnose.md) for the flags, privileges, JSON schema
+and the catalogue of findings.
+
 ## Credentials
 
-`router login` asks for the password (getpass — never argv or the environment), verifies it
-by logging in, and writes `~/.config/router-cli/credentials.json`:
+`router login` looks at the router first (GET only), asks for the password (getpass — never
+argv or the environment), verifies it by logging in once, and writes
+`~/.config/router-cli/credentials.json`:
 
 ```json
 {"routers": {"192.168.0.1": {"driver": "ubee_evw32c", "username": "admin", "password": "..."}},
@@ -347,7 +491,9 @@ any stored credentials — and router-cli leaves that other session alone.
 behind an address changes — a gateway swap, say a Ubee replaced by an ISP's Huawei ONT — the
 entry still describes the old device. `router` never uses an entry's user or password for a
 different driver, and `router doctor` says so with the fix (`router login --driver <new
-driver> --host <host> --user <user>`), instead of failing with the old driver's HTTP 403.
+driver> --host <host> --user <user>`), instead of failing with the old driver's HTTP 403 —
+so does any other command that fails with the old driver (`router status`, `router uptime`,
+...): it ends in the same diagnosis, with the same fix, and the 403 as its cause.
 
 Routers with exotic logins (captchas, JavaScript-computed tokens) could be supported by
 capturing the session with a real browser (e.g. `agent-browser` or Chrome) — that would be the
@@ -363,7 +509,7 @@ reason).
 | --- | --- | --- |
 | Ubee EVW32C-0N / EVW32C-0S (cable gateway, Broadcom firmware) | `ubee_evw32c` (alias `ubee`) | every page mapped; reads verified live; writes built from live forms, verified against captures |
 | OpenWrt with LuCI (rpcd `/ubus` JSON-RPC) | `openwrt` | status, devices, leases, reservations, port forwards, uci areas; verified against fixtures only |
-| Xiaomi / Redmi routers and mesh systems (LuCI JSON API; access-point mode too) | `miwifi` (alias `xiaomi`) | read-only: Wi-Fi clients, mesh node, band, signal, connected time, per-client traffic; verified on a 2-node Mesh System AX3000 NE (firmware 1.0.148) |
+| Xiaomi / Redmi routers and mesh systems (LuCI JSON API; access-point mode too) | `miwifi` (alias `xiaomi`) | read-only: Wi-Fi clients, mesh node, band, signal, connected time, per-client traffic, the node's uptime (`router status`, `router uptime`, behind its admin login), and `router mesh` health of every node (model, ROM, mode, root/satellite, reachability); verified on a 2-node Mesh System AX3000 NE (firmware 1.0.148 and 1.0.180) |
 | Huawei GPON ONT gateways: HG8145X6, HG8145V5, HG8245, EG8145 (EchoLife) | `huawei_hg8xxx` (aliases `huawei`, `hg8145`, `echolife`) | read-only: status, uptime, WAN, LAN/DHCP, Wi-Fi radios, GPON optics, connected devices, leases. Detection verified live on an HG8145X6-6Te (GET-only: its unauthenticated login page, whose own script defines the login flow implemented here); the login itself and the pages behind it are NOT verified on that firmware: they follow the flow and layout documented for the HG8145V5 |
 
 `router drivers` prints the full capability matrix; `router detect` identifies a host without
@@ -379,12 +525,29 @@ default gateway, when its MAC is not the one the inventory recorded (`router dis
 driver that recognises it is not the one the last `router inventory update` polled — the
 router was replaced. It never runs the stale driver against the new box.
 
+Store its login, then look (every command after the first needs no password again):
+
 ```bash
+router detect --host 192.168.0.1       # GET only: "Huawei HG8145X6-6Te -> driver huawei_hg8xxx"
 router login --driver huawei_hg8xxx --host 192.168.0.1 --user root   # asks for the password
-router status                          # model, firmware, uptime, WAN, GPON optics
+router doctor                          # every row ok; the gateway row asks for `router discover`
+router discover                        # records the new gateway
+router inventory update                # the first poll of the new box (the hourly timer does it too)
+router doctor                          # clean: the swap is recorded and the new router polled
+router status                          # model, firmware, uptime, WAN connections, GPON optics
+router uptime                          # since when it is up, restarts seen in earlier readings
 router devices ; router leases ; router dhcp ; router lan ; router wan ; router wifi
 router settings show optical
 ```
+
+`router login` looks before it asks: with GET requests only it checks which router answers
+(a driver saved for the address does not outvote it; a `--driver` the host does not answer to
+is refused), and, on a Huawei, what the login page says about its own state — a locked or
+nearly locked login, or a login flow router-cli cannot speak, is reported **before** the
+password prompt, so nobody types a password that would not be sent. The password is hidden
+(or one line of stdin with `--password-stdin`); a terminal that cannot hide it is an error. It
+logs in once, stores the entry only if that worked (a rejected password stores nothing and is
+not retried), says which saved login it replaced, and logs out again.
 
 Read-only: nothing here writes (`reserve`, `reboot`, ... answer "unsupported", exit 6). Things to
 know before you run it against a box you depend on:
@@ -410,6 +573,30 @@ know before you run it against a box you depend on:
   such a login is reported as rejected. Firmware that serves its login page only over TLS on
   another port (HG8145X7 style) is not recognised.
 
+### Uptime and restarts
+
+`router status` says the same thing on every driver: `uptime_s` (whole seconds since the router
+booted, `null` when it does not say — never 0) and `uptime_text` in `--json`, and "since
+<boot time>" in the text. A router's uptime counter remembers its restarts, so one reading is
+enough to see a restart at 03:00, however late it is taken: `router uptime` prints the uptime,
+when the router booted, and the boots that earlier readings show.
+
+```bash
+router uptime                       # the default router: booted 03:00:07 (5 h 12 min ago)
+router uptime --days 14 --json      # 14 days of readings; {"history": {"boots": [...], "restarts": 3,
+                                    #   "daily_at": "03:00"}}
+router uptime --host 192.168.0.20 --driver miwifi --record    # a Xiaomi node, kept in the inventory
+```
+
+The readings are in the inventory: `router inventory update` (the hourly timer) records one per
+poll for the default router, and `--record` adds one for any router, e.g. from a timer of its
+own. Two readings that disagree about the boot time (reading time minus uptime, within
+90 s plus 0.2% of the time between them) are a restart between them, and when the boots in the
+window fall within ten minutes of each other's time of day on three or more days `router
+uptime` says so ("the boots fall around 03:00 on 3 different days"): a schedule — the router's
+own restart timer, a power timer, the ISP. Two restarts between two readings count as one, and
+a step of this machine's clock looks like a restart of every router at once.
+
 ### Adding a router
 
 A driver is one module in `router_cli/drivers/` that subclasses `BaseDriver`, declares its
@@ -426,7 +613,7 @@ the Ubee driver as the reference implementation (its whole UI is data in
 
 `0` ok · `2` bad usage · `3` needs `--yes` · `4` unknown command/driver/key · `5` no such
 lease/rule/entry · `6` this router cannot do that · `7` router unreachable · `8` not logged
-in / login rejected · `10` router answered something unusable.
+in / login rejected · `9` `router diagnose --fail-on` matched a finding · `10` router answered something unusable.
 
 ## Requirements
 

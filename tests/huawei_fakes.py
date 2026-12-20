@@ -87,6 +87,7 @@ class HuaweiFake:
         lock_left_s: int = 0,
         login_vars: dict[str, str] | None = None,
         encrypted: bool = False,
+        answers_differently: bool = False,
     ) -> None:
         self.base_url = BASE
         self.cookies = CookieJar()
@@ -96,6 +97,9 @@ class HuaweiFake:
         self.lock_left_s = lock_left_s
         self.login_vars = dict(login_vars or {})
         self.encrypted = encrypted
+        # a firmware whose answer to a login is not the documented one: no session cookie,
+        # and nothing counted as a bad attempt either
+        self.answers_differently = answers_differently
         self.overrides: dict[str, str | Exception] = {}
         self.sid: str | None = None
         self.token: str | None = None
@@ -177,6 +181,8 @@ class HuaweiFake:
             and seeded
         )
         self.token = None  # one-time
+        if right and self.answers_differently:
+            return "<html>an answer nobody documented</html>"
         if not right:
             self.bad_attempts += 1
             if self.bad_attempts >= 3:

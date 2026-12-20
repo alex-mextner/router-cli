@@ -26,6 +26,7 @@ EXIT_MISSING_TARGET = 5  # a referenced thing is gone (no such lease, no such MA
 EXIT_UNSUPPORTED = 6  # the driver for this router cannot do that
 EXIT_NETWORK = 7  # the router (or a device) could not be reached
 EXIT_PERMISSION = 8  # not logged in / credentials rejected
+EXIT_FINDINGS = 9  # `router diagnose --fail-on`: a finding at least that severe exists
 EXIT_ROUTER = 10  # the router answered, but not with anything we could use
 EXIT_MISSING_DEP = 127  # a required external tool isn't installed
 
@@ -39,6 +40,7 @@ EXIT_NAMES: dict[int, str] = {
     EXIT_UNSUPPORTED: "unsupported by driver",
     EXIT_NETWORK: "network error",
     EXIT_PERMISSION: "permission error",
+    EXIT_FINDINGS: "findings",
     EXIT_ROUTER: "router error",
     EXIT_MISSING_DEP: "missing dependency",
 }

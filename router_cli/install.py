@@ -42,6 +42,8 @@ metadata:
 ## Invocation
 ```
 router status --json                      # model, firmware, uptime, WAN, DOCSIS summary
+router uptime --json                      # uptime, boot time, restarts seen in earlier readings
+                                          # (a restart every night at 03:00 shows as a pattern)
 router devices --json                     # who is connected (mac, ip, hostname, wifi/lan)
 router leases --json                      # DHCP leases + static reservations
 router reserve <mac> <ip> --name N --dry-run   # pin an IP (shows the exact request)
@@ -55,6 +57,11 @@ router detect                             # which router/driver answers at the a
 router doctor                             # what works and how to fix what doesn't; says when
                                           # the saved driver is not the box that answers (a
                                           # swapped gateway) and when the gateway MAC changed
+router mesh --json                        # Xiaomi mesh: per node model, ROM, mode, role,
+                                          # reachable + ranked findings (read-only; uptime,
+                                          # DHCP state with a stored `router login`; --no-login)
+router diagnose [--no-active] [--json]    # why the network misbehaves: ranked findings, read-only
+router watch --for 10m                    # probe gateway/internet/DNS/link, summarise outages
 ```
 
 ## Rules for agents
@@ -63,7 +70,9 @@ router doctor                             # what works and how to fix what doesn
   never add `--yes` without the user's explicit go-ahead.
 - `router login` is for the HUMAN (it prompts for the password). If a command says
   "no active admin session", ask the user to run `router login`; do not ask for the
-  password in chat.
+  password in chat. It looks at the router first (GET only), refuses a locked or nearly
+  locked login before the prompt, tries the password once and stores it only if it worked.
+  `status`/`uptime` `uptime_s` is seconds since boot, null when the router does not say.
 - Never try to fetch logout/reboot/reset pages; the tool refuses them anyway. There is no
   factory reset.
 - A Huawei ONT locks its web UI after 3 bad logins, and a login logs the human's browser
@@ -71,7 +80,8 @@ router doctor                             # what works and how to fix what doesn
   saved driver belongs to the previous gateway, hand the user its `router login` command.
 - `--show-secrets` reveals Wi-Fi keys and passwords: only when the user asks for them.
 - Exit codes: 0 ok, 2 usage, 3 needs --yes, 4 unknown item, 5 not found, 6 unsupported
-  by this router, 7 unreachable, 8 not logged in, 10 router answered nonsense.
+  by this router, 7 unreachable, 8 not logged in, 9 `diagnose --fail-on` matched,
+  10 router answered nonsense.
 """
 
 SKILL_BLURB = (
@@ -79,6 +89,7 @@ SKILL_BLURB = (
     "`router devices --json`, `router leases`, `router reserve <mac> <ip> --dry-run`, "
     "`router inventory list --json`, `router scan --all-online --json`, `router wifi`, "
     "`router port-forward list`, `router doctor`. "
+    "Network trouble: `router diagnose [--no-active] [--json]`, `router watch --for 10m`. "
     "Writes: always `--dry-run` first; `--yes` only with the user's go-ahead."
 )
 

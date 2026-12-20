@@ -119,8 +119,20 @@ class DocsisSummary:
     provisioning: dict[str, str] = field(default_factory=dict)
 
 
+def format_uptime(seconds: int) -> str:
+    """The uptime text of every driver: ``94 days 01h:25m:22s`` (the Ubee's own format)."""
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{days} days {hours:02d}h:{minutes:02d}m:{secs:02d}s"
+
+
 @dataclass
 class Status:
+    """What ``router status`` reports. ``uptime_s`` means the same on every driver: whole
+    seconds since the router booted (None: it does not say). ``uptime_text`` is that written
+    by :func:`format_uptime`; the Ubee's own text, which that format copies, is kept as is."""
+
     router: RouterInfo
     uptime_s: int | None = None
     uptime_text: str | None = None

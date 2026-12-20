@@ -1,0 +1,14 @@
+{
+ "show": 1,
+ "graph": {
+  "locale": "default",
+  "ssid": "synth",
+  "name": "router_0003",
+  "channel": "release",
+  "hardware": "RD28",
+  "mode": 0,
+  "color": 101,
+  "ip": "10.9.8.4"
+ },
+ "code": 0
+}
