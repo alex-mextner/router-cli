@@ -228,8 +228,9 @@ class OpenWrt(BaseDriver):
             text = transport.get("/")
         except RouterError:
             return None
-        # Only LuCI's own URLs: the bare word "LuCI" also appears in other vendors' pages
-        # (TP-Link's encrypted-LuCI web UI, a hostname in a title) that are not OpenWrt.
+        # LuCI's own URLs only. The bare word "LuCI", and a "<host> - LuCI" title, also appear
+        # in other vendors' pages (a comment in TP-Link's encrypted-LuCI web UI, a hostname in
+        # a title): a stored OpenWrt password is sent to whatever this probe accepts.
         if re.search(r"cgi-bin/luci|luci-static", text):
             return "OpenWrt"
         return None

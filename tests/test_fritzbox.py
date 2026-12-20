@@ -515,3 +515,17 @@ def test_detect_names_the_vendor(fakelan: FakeLan, capsys: pytest.CaptureFixture
     assert cli.main(["detect", "--host", "192.168.0.1", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert (data["driver"], data["model"], data["vendor"]) == ("fritzbox", "FRITZ!Box 7590", "AVM")
+
+
+def test_login_looks_at_tr064_before_it_asks_for_the_password(
+    fakelan: FakeLan, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fakelan.add("192.168.0.1", LAN, FritzFake(tr064=False))
+
+    def no_prompt(prompt: str = "") -> str:
+        raise AssertionError("a password was asked for a box whose TR-064 is off")
+
+    monkeypatch.setattr("getpass.getpass", no_prompt)
+    assert cli.main(["login", "--host", "192.168.0.1", "--user", "tester"]) != 0
+    assert "TR-064" in capsys.readouterr().err
+    assert credentials.entry(LAN) is None

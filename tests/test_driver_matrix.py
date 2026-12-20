@@ -8,8 +8,6 @@ accepts ITS pages; this file feeds every family's pages to every family's probe.
 
 from __future__ import annotations
 
-import ast
-import inspect
 from collections.abc import Callable
 from pathlib import Path
 
@@ -26,7 +24,7 @@ from tp_link_fakes import LegacyFake, LuciFake
 from router_cli import drivers
 from router_cli._errors import RouterError
 from router_cli.drivers import ALIASES, DRIVERS
-from router_cli.http import Transport
+from router_cli.http import HttpRequest, Transport
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -77,6 +75,21 @@ FAMILIES: list[tuple[str, str, Callable[[], Transport]]] = [
 ]
 
 
+class GetOnly:
+    """A family's host that fails the test if a probe sends anything but a GET: a probe that
+    answers one way on a login challenge and then POSTs would otherwise pass unseen."""
+
+    def __init__(self, inner: Transport) -> None:
+        self._inner = inner
+        self.base_url = inner.base_url
+
+    def get(self, path: str) -> str:
+        return self._inner.get(path)
+
+    def send(self, request: HttpRequest) -> str:
+        raise AssertionError(f"a probe must be GET-only, sent {request.method} {request.path}")
+
+
 def claims(host: Transport) -> list[str]:
     """Every driver whose own probe returns a model for this host (no ordering involved)."""
     found = []
@@ -99,9 +112,8 @@ def test_the_matrix_covers_every_registered_driver() -> None:
 def test_a_familys_own_host_is_claimed_by_that_driver_only(
     owner: str, label: str, make: Callable[[], Transport]
 ) -> None:
-    host = make()
-    assert claims(host) == [owner], label
-    found = drivers.detect(make())
+    assert claims(GetOnly(make())) == [owner], label
+    found = drivers.detect(GetOnly(make()))
     assert found is not None and found[0] == owner, label
 
 
@@ -123,10 +135,10 @@ LANDING = {
 FIXTURE_FILES = sorted(p for p in FIXTURES.rglob("*") if p.is_file())
 
 
-@pytest.mark.parametrize("path", FIXTURE_FILES, ids=lambda p: str(p.relative_to(FIXTURES)))
+@pytest.mark.parametrize("path", FIXTURE_FILES, ids=lambda p: p.relative_to(FIXTURES).as_posix())
 def test_no_probe_claims_another_familys_fixture(path: Path) -> None:
-    relative = str(path.relative_to(FIXTURES))
-    own = OWNER[relative.split("/", 1)[0]]
+    relative = path.relative_to(FIXTURES).as_posix()
+    own = OWNER[path.relative_to(FIXTURES).parts[0]]
     host = Catchall(path.read_text(encoding="utf-8", errors="replace"))
     got = claims(host)
     if relative in LANDING:
@@ -136,7 +148,7 @@ def test_no_probe_claims_another_familys_fixture(path: Path) -> None:
 
 
 def test_every_landing_fixture_exists() -> None:
-    assert {str(p.relative_to(FIXTURES)) for p in FIXTURE_FILES} >= set(LANDING)
+    assert {p.relative_to(FIXTURES).as_posix() for p in FIXTURE_FILES} >= set(LANDING)
 
 
 # ── the registry ────────────────────────────────────────────────────────────
@@ -148,19 +160,8 @@ def test_registry_keys_are_the_drivers_names() -> None:
     assert all(key == cls.name for key, cls in DRIVERS.items())
 
 
-def test_no_alias_is_defined_twice_or_shadows_a_driver() -> None:
-    source = inspect.getsource(drivers)
-    aliases = next(
-        node.value
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.AnnAssign)
-        and isinstance(node.target, ast.Name)
-        and node.target.id == "ALIASES"
-        and isinstance(node.value, ast.Dict)
-    )
-    keys = [k.value for k in aliases.keys if isinstance(k, ast.Constant)]
-    assert len(keys) == len(set(keys)), sorted({k for k in keys if keys.count(k) > 1})
-    assert set(keys) == set(ALIASES)  # nothing computed that the literal does not show
+def test_no_alias_shadows_a_driver_or_names_an_unknown_one() -> None:
+    # (an alias written twice in the ALIASES literal is ruff's F601, so it cannot land)
     assert not set(ALIASES) & set(DRIVERS)  # an alias never hides a driver's own name
     assert set(ALIASES.values()) <= set(DRIVERS)
 

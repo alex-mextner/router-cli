@@ -49,6 +49,32 @@ def test_detect() -> None:
     assert detect(UbusFake({})) == ("openwrt", "OpenWrt")
 
 
+class _Root:
+    base_url = "http://192.0.2.1"
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def get(self, path: str) -> str:
+        return self.text
+
+    def send(self, request: object) -> str:
+        raise AssertionError("a probe is GET-only")
+
+
+@pytest.mark.parametrize(
+    ("page", "claimed"),
+    [
+        ('<link href="/luci-static/bootstrap/cascade.css">', True),
+        ("<title>gw - LuCI</title>", False),  # a title is not evidence: anyone can write one
+        ("<!-- the encrypted-LuCI web UI shell -->", False),  # the word alone is not LuCI
+        ("<html>router</html>", False),
+    ],
+)
+def test_probe_wants_luci_s_own_urls(page: str, claimed: bool) -> None:
+    assert (OpenWrt.probe(_Root(page)) == "OpenWrt") is claimed
+
+
 def test_status() -> None:
     d, fake = driver()
     status = d.status()
