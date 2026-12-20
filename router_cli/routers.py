@@ -356,7 +356,16 @@ def _endpoint_at(entry: credentials.Entry, ip: str, port: int) -> str:
 def _given_port(raw: str) -> int:
     """The port typed after the address (``192.168.0.1:8080``), or 0."""
     given = credentials.host_key(raw).split("/", 1)[0]
-    return int(given.rsplit(":", 1)[1]) if given.count(":") == 1 else 0
+    if given.count(":") != 1:
+        return 0
+    text = given.rsplit(":", 1)[1]
+    if not text.isdigit() or not 0 < int(text) <= 65535:
+        raise UsageError(
+            what=f"{raw!r} has an invalid port",
+            why=f"{text!r} is not a port number (1-65535)",
+            how="write it like 192.168.0.1:8443",
+        )
+    return int(text)
 
 
 def _pinned(entry: credentials.Entry | None, base: str) -> bool:
@@ -371,6 +380,7 @@ def raw_target(raw: str, source: str) -> Target:
     base = normalize_base(raw)
     host = _host_part(raw)
     explicit = "://" in raw  # only a scheme is a choice; a bare port keeps the stored scheme
+    given_port = _given_port(raw)  # an invalid port stops here, before any probe
     mac = _world.WORLD.mac_at(host) if is_ipv4(host) else None
     router = None
     entry = None
@@ -381,7 +391,7 @@ def raw_target(raw: str, source: str) -> Target:
     # the login is the one stored for the MAC that answers; an inventory grouping of two
     # devices is a display matter and authorises nothing
     if entry and not explicit:
-        base = _endpoint_at(entry, host, _given_port(raw) or entry.port)  # its login's scheme
+        base = _endpoint_at(entry, host, given_port or entry.port)  # its login's scheme
     return Target(base, host, mac, router, source, entry, pinned=_pinned(entry, base))
 
 

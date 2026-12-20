@@ -830,6 +830,7 @@ def test_a_mesh_probe_sends_a_stored_login_only_where_it_was_made(fakelan: FakeL
     addresses.remember(MAC, OLD, "host")
     assert _stored_credentials(OLD, _AtBase(f"http://{OLD}")) is None  # not over a weaker scheme
     assert _stored_credentials(OLD, _AtBase(f"https://{OLD}")) == ("admin", "pw")  # an upgrade
+    assert _stored_credentials(OLD, _AtBase("https://192.168.0.99")) is None  # another box
     credentials.store(MAC, "miwifi", "admin", "pw", scheme="http", port=8080)
     assert _stored_credentials(OLD, _AtBase(f"http://{OLD}")) is None  # not another service
     assert _stored_credentials(OLD, _AtBase(f"http://{OLD}:8080")) == ("admin", "pw")
@@ -856,12 +857,43 @@ def test_a_failure_after_a_pinned_router_answered_is_not_rewritten_as_a_downgrad
 def test_the_gateway_candidate_is_stored_under_the_mac_verified_at_its_address(
     fakelan: FakeLan,
 ) -> None:
-    with Inventory() as inv:  # the inventory groups A (the live gateway) with B, B listed first
+    with Inventory() as inv:  # the inventory groups the live gateway MAC with B, listed first
         inv.record_discovery(
-            [Sighting(OTHER, "192.168.0.2"), Sighting(MAC, "192.168.0.1")], full_sweep=False
+            [
+                Sighting(OTHER, "192.168.0.2", names=[("router-group", "mdns")]),
+                Sighting(MAC, "192.168.0.1"),
+            ],
+            full_sweep=False,
         )
         inv.save_fact(OTHER, "ha", {"macs": [OTHER, MAC], "name": "x"})
+    fakelan.add("192.168.0.2", OTHER)  # the group's primary answers at its own address
     fakelan.add("192.168.0.1", MAC, HuaweiFake())
     fakelan.gateway_ip = "192.168.0.1"
-    gateway = next(c for c in routers.candidates() if "default gateway" in c.why)
-    assert gateway.router.mac == MAC
+    found = routers.candidates(probe=False)
+    gateway = next(c for c in found if "default gateway" in c.why)
+    assert (gateway.router.mac, gateway.ip) == (MAC, "192.168.0.1")  # not OTHER at the gateway
+
+
+def test_a_pinned_https_router_that_never_answers_is_refused_on_its_first_request(
+    https_router: HuaweiFake, fakelan: FakeLan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The real transport builds nothing until its first request, so that is where it fails."""
+
+    def dead(*_: object) -> str:
+        raise NetworkError(what="could not reach", why="connection refused", how="")
+
+    https_router.get = dead  # type: ignore[method-assign]
+    https_router.send = dead  # type: ignore[method-assign]
+    assert cli.main(["status"]) == 7
+    err = capsys.readouterr().err
+    assert "does not fall back to plain http" in err and f"{HTTPS} did not answer" in err
+    assert not [b for b in fakelan.bases if b.startswith("http://")]
+
+
+def test_a_bad_port_is_a_usage_error_before_anything_is_probed(
+    https_router: HuaweiFake, fakelan: FakeLan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fakelan.calls.clear()
+    for bad in ("192.168.0.1:nope", "192.168.0.1:0", "192.168.0.1:99999"):
+        assert cli.main(["status", "--host", bad]) == 2, bad
+    assert fakelan.calls == []

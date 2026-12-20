@@ -678,11 +678,13 @@ def _init_info_url(host: str) -> str:
     return f"http://{host}{INIT_INFO}"
 
 
-def _on_stored_endpoint(entry: Any, base_url: str) -> bool:
+def _on_stored_endpoint(entry: Any, base_url: str, host: str) -> bool:
     """Whether ``base_url`` (what the node's transport really talks to, after any redirect) is
     the scheme and port the stored login succeeded on: a password is only sent where it works,
     never to another service on the box or over a weaker scheme."""
     parts = urllib.parse.urlsplit(base_url)
+    if parts.hostname != host:  # a redirect to another box is not the node whose login this is
+        return False
     scheme = parts.scheme or "http"
     default = 443 if scheme == "https" else 80
     return (scheme, parts.port or default) == (
@@ -703,7 +705,7 @@ def _stored_credentials(host: str, transport: Transport) -> tuple[str, str] | No
         return None
     if entry is None or (entry.driver and entry.driver != "miwifi"):
         return None
-    if not _on_stored_endpoint(entry, transport.base_url):
+    if not _on_stored_endpoint(entry, transport.base_url, host):
         return None
     user = entry.username or "admin"
     secret = credentials.password_for(entry.mac, "miwifi", user)

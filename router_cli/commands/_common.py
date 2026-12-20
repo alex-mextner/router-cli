@@ -255,6 +255,8 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
         if target.pinned:
             raise _pinned_refusal(target.base, exc) from exc
         raise
+    if target.pinned:
+        _guard_first_contact(transport, target.base)
     cls = drivers.get(name)
     user = resolve_user(args, target.entry, name)
     mac = target.entry.mac if target.entry else ""
@@ -422,6 +424,31 @@ def explain_failure(error: RouterCliError) -> RouterCliError | None:
             how=verdict.fix,
         )
     return None
+
+
+def _guard_first_contact(transport: Any, base: str) -> None:
+    """A transport builds no connection until its first request, so the refusal for a pinned
+    https endpoint that never answers is raised from the first request: a failure BEFORE any
+    answer is "that endpoint is down" (and nothing is retried over http); one after an answer is
+    an ordinary failure and keeps its own message."""
+    answered = False
+
+    def guarded(call: Callable[..., str]) -> Callable[..., str]:
+        def run(*args: Any, **kwargs: Any) -> str:
+            nonlocal answered
+            try:
+                reply = call(*args, **kwargs)
+            except NetworkError as exc:
+                if answered:
+                    raise
+                raise _pinned_refusal(base, exc) from exc
+            answered = True
+            return reply
+
+        return run
+
+    for name in ("get", "send"):
+        setattr(transport, name, guarded(getattr(transport, name)))
 
 
 def _pinned_refusal(where: str, error: NetworkError) -> NetworkError:
