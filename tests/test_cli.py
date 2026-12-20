@@ -155,3 +155,49 @@ def test_fixtures_are_synthetic() -> None:
             assert mac.lower().startswith("02:00:00") or mac == "00:00:00:00:00:00", (path, mac)
         for ip in ip_re.findall(text):
             assert allowed_ip.match(ip), (path, ip)
+
+
+def test_huawei_fixtures_carry_only_synthetic_identifiers() -> None:
+    """The Huawei fixtures name no real serial, host or Wi-Fi name. The walk above covers MACs
+    and IPs; this one covers the other identifiers a router page carries."""
+    pages = sorted((FIXTURES / "huawei").glob("*.asp"))
+    assert len(pages) >= 10  # a moved directory must not skip the guard
+    for path in pages:
+        text = path.read_text(encoding="utf-8")
+        for serial in re.findall(r'stDeviceInfo\("[^"]*","([^"]*)"', text):
+            assert serial.startswith("SYNTHETIC"), (path, "serial")
+        for ssid in re.findall(r'new stWlan\("[^"]*","([^"]*)"', text):
+            assert ssid == "" or ssid.startswith("Synthetic"), (path, "ssid")
+        for host in re.findall(r'new USERDevice\((?:"[^"]*",){9}"([^"]*)"', text):
+            assert host == "" or host.startswith("synthetic"), (path, "hostname")
+
+
+def test_mesh_fixtures_carry_only_synthetic_identifiers() -> None:
+    """The Xiaomi mesh fixtures carry no real device id, IMEI or Wi-Fi name."""
+    uuid_re = re.compile(r"^00000000-0000-4000-8000-0{11}\d$")
+    files = sorted((FIXTURES / "miwifi" / "mesh").rglob("*.json"))
+    assert len(files) >= 6  # a moved directory must not skip the guard
+    for path in files:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if "routerId" in data:
+            assert uuid_re.match(data["routerId"]), (path, "routerId")
+            assert data["id"].startswith("00000/SYNTHETIC"), (path, "id")
+            assert data["imei"] == "" and data["miioDid"] == "", (path, "device ids")
+        graph = data.get("graph", {})
+        for node in (graph, *graph.get("leafs", [])):
+            # "c3ludGg=" is base64 "synth"
+            assert node.get("ssid", "synth") in ("synth", "c3ludGg="), (path, "ssid")
+
+
+def test_docs_show_only_documentation_macs() -> None:
+    """Guard: no page of the documentation shows a MAC outside the documentation ranges."""
+    root = Path(__file__).parent.parent
+    mac_re = re.compile(
+        r"(?<![0-9A-Fa-f:-])([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})(?![0-9A-Fa-f:-])"
+    )
+    pages = [*sorted((root / "docs").rglob("*.md")), root / "README.md", root / "AGENTS.md"]
+    assert len(pages) > 3
+    for page in pages:
+        for mac in mac_re.findall(page.read_text(encoding="utf-8")):
+            norm = mac.lower().replace("-", ":")
+            assert norm.startswith(("02:00:00", "aa:bb:cc", "00:00:5e")), (page.name, mac)
