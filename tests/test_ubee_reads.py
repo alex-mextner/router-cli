@@ -39,6 +39,19 @@ def test_status() -> None:
     assert status.lan_ip == "192.168.0.1"
 
 
+def test_info_reports_the_lan_mac_then_the_modems_and_not_the_wan_mac() -> None:
+    info = driver().info()
+    assert info.macs == ["02:00:00:00:01:1a", "02:00:00:00:01:1b"]  # LAN, cable modem
+    assert "02:00:00:00:01:1c" not in info.macs  # the WAN MAC may be cloned from another router
+
+
+def test_info_keeps_the_modem_mac_when_the_lan_page_cannot_be_read() -> None:
+    fake = UbeeFake()
+    fake.overrides["UbeeLanSetup.asp"] = ubee_page("login.asp")  # the session ended: login form
+    info = UbeeEVW32C(fake, None).info()
+    assert info.macs == ["02:00:00:00:01:1b"] and info.model == "EVW32C-0N"
+
+
 def test_uptime_and_expiry_parsing() -> None:
     assert parse_uptime("1 days 01h:00m:05s") == 90005
     assert parse_uptime("garbage") is None

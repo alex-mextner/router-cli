@@ -15,6 +15,7 @@ reported with its fix, and is never run against the host.
 from __future__ import annotations
 
 import argparse
+import os
 import sqlite3
 import sys
 import time
@@ -22,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .. import credentials, drivers, icons, oui
+from .. import credentials, drivers, icons, oui, routers
 from .._errors import (
     EXIT_NETWORK,
     EXIT_OK,
@@ -117,15 +118,15 @@ def _local_checks(check: Check) -> None:
     check("local", "python", py_ok, sys.version.split()[0], "" if py_ok else "install Python 3.11+")
     try:
         data = credentials.load_file()
-        routers = sorted(data["routers"])
+        stored = sorted(data["routers"])
         parked = [*data["pending"], *data["stale"]]
         check(
             "local",
             "credentials",
-            bool(routers) or None,
-            f"{credentials.path()}: {len(routers)} router(s), default {data.get('default') or '-'}"
+            bool(stored) or None,
+            f"{credentials.path()}: {len(stored)} router(s), default {data.get('default') or '-'}"
             + (f"; {len(data['pending'])} pending, {len(data['stale'])} stale" if parked else ""),
-            "" if routers else "run `router login` (needed when no admin session is open)",
+            "" if stored else "run `router login` (needed when no admin session is open)",
         )
         for host in data["stale"]:
             check(
@@ -207,7 +208,7 @@ def gateway_state(host: str) -> GatewayState | None:
     try:
         with Inventory() as inv:
             history = inv.gateway_history()
-            change = inv.gateway_change(mac)
+            change = inv.gateway_change(mac, routers.stored_macs(mac))
             router = inv.router()
             polled_at = inv.meta("last_poll") or ""
     except (sqlite3.Error, OSError):
@@ -308,7 +309,8 @@ def _driver_checks(
 ) -> str | int:
     """The driver and gateway rows. Returns the driver the rest of the checks run with, or
     the exit code when the configured one is not (or no driver) for this host."""
-    host = credentials.host_key(base)  # what the repair commands name (scheme-less, port kept)
+    host = credentials.host_key(base)  # what the checks name (scheme-less, port kept)
+    typed = _typed_host(args, base)  # what the repair commands name: the scheme the user chose
     state = gateway_state(C.resolve_target(args).ip)  # the gateway is compared by its bare address
     gateway = judge_gateway(state, found, time.time()) if state else None
     try:
@@ -316,13 +318,41 @@ def _driver_checks(
     except RouterCliError as exc:  # a driver name this version does not know
         check("router", "driver", False, exc.what, exc.how)
         return EXIT_NETWORK
-    verdict = C.judge_driver(host, configured, found, swapped=bool(gateway and gateway[0] is None))
+    verdict = C.judge_driver(
+        host,
+        configured,
+        found,
+        swapped=bool(gateway and gateway[0] is None),
+        repair_host=typed,
+        repair_user=getattr(args, "user", None) or os.environ.get("ROUTER_CLI_USER"),
+    )
     check("router", "driver", verdict.ok, verdict.detail, verdict.fix)
     if gateway:
         check("router", "gateway", *gateway)
     if verdict.name is None:
         return EXIT_ROUTER if found else EXIT_NETWORK
     return verdict.name
+
+
+def _typed_host(args: argparse.Namespace, base: str) -> str:
+    """How a repair command should name the host: ``base`` (scheme included) when the user typed
+    a scheme or the router's login is pinned to https, else the bare address (plain http is
+    what every command assumes)."""
+    given = getattr(args, "host", None) or os.environ.get("ROUTER_CLI_HOST") or ""
+    return base if "://" in given or base.startswith("https://") else credentials.host_key(base)
+
+
+def _login_fix(args: argparse.Namespace) -> str:
+    """The ``router login`` that stores the missing credential, naming what the user typed."""
+    flags = []
+    target = C.resolve_target(args)
+    host = _typed_host(args, target.base)
+    if getattr(args, "host", None) or os.environ.get("ROUTER_CLI_HOST") or host != target.ip:
+        flags.append(f"--host {host}")
+    typed_user = getattr(args, "user", None) or os.environ.get("ROUTER_CLI_USER")
+    if typed_user:
+        flags.append(f"--user {typed_user}")
+    return " ".join(["run `router login", *flags]) + "`"
 
 
 def _credentials_row(args: argparse.Namespace, check: Check, name: str) -> bool:
@@ -333,7 +363,7 @@ def _credentials_row(args: argparse.Namespace, check: Check, name: str) -> bool:
     if stored:
         fix = ""
     elif user:
-        fix = "run `router login`"
+        fix = _login_fix(args)
     else:  # a family with no default user (FRITZ!Box): name the box, or every router gets it
         fix = (
             f"run `router login --driver {name} --host {C.resolve_target(args).base} --user <name>`"
@@ -350,6 +380,7 @@ def _credentials_row(args: argparse.Namespace, check: Check, name: str) -> bool:
 
 def _session_checks(args: argparse.Namespace, check: Check, base: str, name: str) -> int:
     args.driver = name  # decided: open_driver must not probe the host a second time
+    args._driver_verified = name  # `judge_driver` just compared it with detection
     has_creds = _credentials_row(args, check, name)
     try:
         driver = C.open_driver(args)

@@ -85,3 +85,25 @@ def test_the_vendor_is_the_oui_vendor_of_each_mac(inv: Inventory) -> None:
     assert change is not None
     assert change.previous.vendor == "Huawei"
     assert change.vendor and change.vendor != "Huawei"
+
+
+def test_a_gateway_that_answers_under_a_mac_it_reported_itself_is_not_a_swap(
+    inv: Inventory,
+) -> None:
+    """The ARP table shows another of the box's own MACs (a radio numbered far from the LAN MAC):
+    the stored login's MAC list says it is one box, where proximity alone says "swapped"."""
+    saw_gateway(inv, OLD, "2026-10-07T19:21:13+00:00")
+    far = "02:00:00:00:dd:77"
+    assert inv.gateway_change(far) is not None  # numbering alone cannot tell
+    assert inv.gateway_change(far, own_macs=(OLD, far)) is None
+    # a list that does not name the old gateway is no excuse
+    assert inv.gateway_change(far, own_macs=(far, OTHER)) is not None
+
+
+def test_the_macs_a_stored_login_reported_are_read_without_probing(inv: Inventory) -> None:
+    from router_cli import credentials, routers
+
+    far = "02:00:00:00:dd:77"
+    credentials.store(far, "openwrt", "root", "pw", macs=[OLD])
+    assert set(routers.stored_macs(far)) == {far, OLD}
+    assert routers.stored_macs(OTHER) == ()

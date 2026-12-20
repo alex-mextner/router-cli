@@ -20,6 +20,7 @@ from typing import Any
 from .. import credentials, drivers, routers
 from .._errors import (
     ConfirmationRequired,
+    MissingTargetError,
     NetworkError,
     RouterCliError,
     RouterError,
@@ -287,6 +288,8 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
         raise
     if target.pinned:
         _guard_first_contact(transport, target.base)
+    if target.entry:
+        _verify_relogins(transport, target.ip, target.entry.macs)
     cls = drivers.get(name)
     user = resolve_user(args, target.entry, name)
     mac = target.entry.mac if target.entry else ""
@@ -294,6 +297,11 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
     def creds() -> tuple[str, str] | None:
         secret = credentials.password_for(mac, name, user) if mac and user else None
         return (user, secret) if secret else None
+
+    if configured and creds() and getattr(args, "_driver_verified", None) != name:
+        # a stored password is sent only to a box detection names as this driver; a driver
+        # chosen by detection just now has been asked already
+        require_detected(name, credentials.host_key(target.base), transport, configured[1])
 
     return track(cls(transport, creds), args, configured)
 
@@ -383,11 +391,18 @@ def judge_driver(
     configured: tuple[str, str] | None,
     found: tuple[str, str] | None,
     swapped: bool,
+    *,
+    repair_host: str | None = None,
+    repair_user: str | None = None,
 ) -> DriverVerdict:
     """Decide between the driver CONFIGURED for ``host`` (name, where it was set: --driver,
     ROUTER_CLI_DRIVER or credentials.json) and the one whose GET-only probe FOUND the host
     (name, model). A configured driver that is not the one that recognises the host is never
-    run against it: its pages answer HTTP 403 and its login can lock the real device."""
+    run against it: its pages answer HTTP 403 and its login can lock the real device.
+
+    ``repair_host`` / ``repair_user`` are what the user typed (``--host https://...:8443``,
+    ``--user``): the repair command names them instead of the bare address and the family's
+    default user."""
     if found is None:
         if configured is None:
             return DriverVerdict(
@@ -408,11 +423,12 @@ def judge_driver(
     detail = f"{wrong} is {set_by}, but {host} is a {label} (driver {name})" + (
         " — the gateway behind this address was replaced (see gateway)" if swapped else ""
     )
-    detect = f"`router detect --host {host}` shows what answers"
+    target = repair_host or host
+    detect = f"`router detect --host {target}` shows what answers"
     if source == "credentials.json":
-        user = DEFAULT_USERS.get(name, "<user>")
+        user = repair_user or DEFAULT_USERS.get(name, "<user>")
         fix = (
-            f"run `router login --driver {name} --host {host} --user {user}` (the login "
+            f"run `router login --driver {name} --host {target} --user {user}` (the login "
             f"stored for this router names {wrong}); {detect}"
         )
     elif source == "--driver":
@@ -420,6 +436,38 @@ def judge_driver(
     else:
         fix = f"unset {source}, or set it to {name}; {detect}"
     return DriverVerdict(None, False, detail, fix)
+
+
+def not_this_box(driver: str, source: str, host: str, found: tuple[str, str] | None) -> RouterError:
+    """The refusal for a stored (or named) ``driver`` that GET-only detection does not name for
+    ``host`` (``found`` is what it did name): what answers instead, the ``router login`` that
+    fixes it, and that the stored password was not tried."""
+    verdict = judge_driver(host, (driver, source), found, swapped=False)
+    if verdict.name is None:  # another driver recognises it: the box was replaced
+        return RouterError(
+            what=verdict.detail,
+            why="the stored credential belongs to the old device and was not tried",
+            how=verdict.fix,
+        )
+    return RouterError(
+        what=f"the stored driver {driver} is not what answers at {host}",
+        why="GET-only detection does not name it there, so the stored credential was not tried",
+        how=f"`router detect --host {host}` names the driver; `router login --driver <it> "
+        f"--host {host}` stores a credential for the new box",
+    )
+
+
+def require_detected(
+    driver: str, host: str, transport: Transport, source: str = "credentials.json"
+) -> None:
+    """Raise unless GET-only ``drivers.detect`` names ``driver`` for the box behind
+    ``transport``. Every send of a stored password goes through this first: a driver's own
+    ``probe`` is not enough (OpenWrt's is a loose LuCI match that a same-MAC firmware swap
+    still satisfies, while ``detect`` asks the specific families first). An unreachable box
+    raises its NetworkError."""
+    found = drivers.detect(transport)
+    if found is None or found[0] != drivers.get(driver).name:
+        raise not_this_box(driver, source, host, found)
 
 
 def explain_failure(error: RouterCliError) -> RouterCliError | None:
@@ -459,8 +507,8 @@ def explain_failure(error: RouterCliError) -> RouterCliError | None:
 def _guard_first_contact(transport: Any, base: str) -> None:
     """A transport builds no connection until its first request, so the refusal for a pinned
     https endpoint that never answers is raised from the first request: a failure BEFORE any
-    answer is "that endpoint is down" (and nothing is retried over http); one after an answer is
-    an ordinary failure and keeps its own message."""
+    answer (an HTTP error reply is one) is "that endpoint is down" (and nothing is retried over
+    http); one after an answer is an ordinary failure and keeps its own message."""
     answered = False
 
     def guarded(call: Callable[..., str]) -> Callable[..., str]:
@@ -472,6 +520,9 @@ def _guard_first_contact(transport: Any, base: str) -> None:
                 if answered:
                     raise
                 raise _pinned_refusal(base, exc) from exc
+            except RouterCliError:
+                answered = True  # an HTTP error reply is still an answer: the endpoint is up
+                raise
             answered = True
             return reply
 
@@ -479,6 +530,35 @@ def _guard_first_contact(transport: Any, base: str) -> None:
 
     for name in ("get", "send"):
         setattr(transport, name, guarded(getattr(transport, name)))
+
+
+def _verify_relogins(transport: Any, ip: str, macs: Sequence[str]) -> None:
+    """A session that ended mid-command is renewed by logging in AGAIN, at the address this
+    command resolved a while ago. The first login follows the identity check that found the
+    router; each later one asks the LAN again which MAC answers at ``ip`` and refuses to send
+    the stored password to anything that is not one of the router's."""
+    logins = 0
+    send = transport.send
+
+    def checked(request: Any, *args: Any, **kwargs: Any) -> str:
+        nonlocal logins
+        if request.kind == "login":
+            logins += 1
+            if logins > 1:
+                here = _world.WORLD.mac_at(ip)
+                if here is None or here not in macs:
+                    # not a RouterError: drivers rewrite those as "bad password"
+                    raise MissingTargetError(
+                        what=f"{ip} no longer answers as the router this login belongs to"
+                        + (f" (it is {here} now)" if here else " (nothing answers there)"),
+                        why="the session ended and logging in again would send the stored "
+                        "password to whatever answers at that address now",
+                        how="run the command again (the router is found by its MAC); "
+                        "`router login` stores a login for a new box",
+                    )
+        return str(send(request, *args, **kwargs))
+
+    setattr(transport, "send", checked)  # noqa: B010 - the instance's own method, wrapped
 
 
 def _pinned_refusal(where: str, error: NetworkError) -> NetworkError:

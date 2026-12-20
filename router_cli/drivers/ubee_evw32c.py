@@ -247,7 +247,19 @@ class UbeeEVW32C(BaseDriver):
             firmware=kv.get("ID_LABEL_TABLE_FIRMWARE_VERSION", ""),
             hardware=kv.get("ID_LABEL_TABLE_HARDWARE_VERSION", ""),
             serial=kv.get("ID_LABEL_TABLE_CABLE_MODEM_SERIAL_NUMBER", ""),
+            macs=self._own_macs(kv.get("ID_LABEL_TABLE_CABLE_MODEM_MAC_ADDRESS", "")),
         )
+
+    def _own_macs(self, modem_mac: str) -> list[str]:
+        """The LAN MAC (the page behind ``lan``) first, then the cable modem's. The WAN MAC is
+        left out: it can be cloned from the router this box replaced. A LAN page that cannot be
+        read leaves just the modem's."""
+        try:
+            lan = self._fetch("UbeeLanSetup.asp").kv().get("ID_LABEL_MAC_ADDRESS", "")
+        except RouterCliError:
+            lan = ""
+        found = [normalize_mac(m) for m in (lan, modem_mac) if is_mac(m)]
+        return [m for i, m in enumerate(found) if m not in _EMPTY_MACS and m not in found[:i]]
 
     def uptime_s(self) -> int | None:
         text = self._fetch("UbeeSysInfo.asp").kv().get("ID_LABEL_TABLE_SYSTEM_UP_TIME")

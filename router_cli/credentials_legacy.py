@@ -378,7 +378,8 @@ def heal() -> bool:
 
     The probes run WITHOUT the file lock (they take seconds); the result is applied to a
     fresh read under it, to the entries that are still pending, so a ``forget`` or a login
-    that happened meanwhile is never undone."""
+    that happened meanwhile is never undone, and an entry another process ruled ambiguous while
+    these probes ran is not bound by their (older) verdict."""
     pending = credentials.load_file().get("pending") or {}
     verdicts = {
         host: _inspect(host, str(rec.get("driver") or ""))
@@ -393,7 +394,8 @@ def heal() -> bool:
         data = credentials.load_file()
         for host, inspected in verdicts.items():
             rec = data["pending"].get(host)
-            if isinstance(rec, dict):  # not forgotten meanwhile
+            # not forgotten, and not ruled ambiguous, meanwhile: the probe ran before that
+            if isinstance(rec, dict) and not rec.get("ambiguous"):
                 changed |= _retry(data, host, rec, inspected, cleanup)
         if changed:
             credentials.save_file(data)

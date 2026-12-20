@@ -77,7 +77,7 @@ check shows `skipped`).
 | each Xiaomi node (via `mesh_health(login=True)`, a password stored for exactly that node) | mode (router / access point), uptime | `mesh.*` findings, `device.readout`, a node's reboot against the link drops |
 
 Safeguards: one login per device, read-only pages, logged out again; the stored driver's
-GET-only detection must recognise the device first — a credential stored for another box is
+GET-only detection (`router detect`) must name the stored driver for the device first — a credential stored for another box is
 **never tried** (the login of the router with the MAC answering at that address is the only one
 looked up; an old IP-keyed entry for the Ubee the ISP swapped for a Huawei is `stale` and never
 used) and is reported as a degraded

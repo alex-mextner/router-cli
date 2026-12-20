@@ -83,7 +83,7 @@ from __future__ import annotations
 import itertools
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -264,6 +264,44 @@ def _same_box(a: str, b: str, span: int = 16) -> bool:
     return a[:14] == b[:14] and abs(int(a[15:], 16) - int(b[15:], 16)) <= span
 
 
+def _best_member(members: list[str], rows: dict[str, sqlite3.Row]) -> str:
+    """The member online now, else the one seen last (ties: the listed order)."""
+
+    def seen(m: str) -> str:
+        return str(rows[m]["last_seen"] or "") if m in rows else ""
+
+    def offline(m: str) -> bool:
+        return not (m in rows and rows[m]["online"])
+
+    return min(sorted(members, key=seen, reverse=True), key=offline)
+
+
+def _present_macs(listed: Any, present: set[str]) -> list[str]:
+    return [m for m in listed or [] if isinstance(m, str) and m in present]
+
+
+def _named_groups(
+    mac: str, facts: dict[str, Any], present: set[str]
+) -> list[tuple[list[str], str | None]]:
+    """The multi-MAC groups the facts of ``mac`` (a present MAC) name, as (members, the primary
+    when the fact names it, else None): its ``same_device_as``, the MACs a router reported of
+    itself at login (``router`` fact), and a Home Assistant device's (``ha`` fact)."""
+    groups: list[tuple[list[str], str | None]] = []
+    other = (facts.get("net") or {}).get("same_device_as")
+    if isinstance(other, str) and other in present:
+        groups.append(([mac, other], other))
+    reported = _present_macs((facts.get("router") or {}).get("macs"), present)
+    if mac in reported and len(reported) > 1:
+        groups.append((reported, None))
+    ha = facts.get("ha") or {}
+    ha_macs = _present_macs(ha.get("macs"), present)
+    if mac not in ha_macs and ha.get("matched") in ("host", "id"):
+        ha_macs.append(mac)
+    if len(ha_macs) > 1:
+        groups.append((ha_macs, None))
+    return groups
+
+
 def _driver_vendor(driver: str | None) -> str | None:
     if not driver:
         return None
@@ -435,79 +473,97 @@ class Inventory:
                 seen.add(mac)
                 if mac not in known:
                     new.append(mac)
-                self.db.execute(
-                    """
-                    INSERT INTO devices (mac, first_seen, last_seen, online, ip, hostname,
-                                         interface, band, vendor, random_mac)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(mac) DO UPDATE SET
-                        first_seen = COALESCE(devices.first_seen, excluded.first_seen),
-                        last_seen = excluded.last_seen,
-                        online = CASE WHEN ? THEN devices.online ELSE 1 END,
-                        ip = COALESCE(excluded.ip, devices.ip),
-                        hostname = COALESCE(excluded.hostname, devices.hostname),
-                        interface = excluded.interface,
-                        band = excluded.band,
-                        vendor = COALESCE(excluded.vendor, devices.vendor),
-                        random_mac = excluded.random_mac
-                    """,
-                    (
-                        mac,
-                        at,
-                        at,
-                        0 if sweeps_rule else 1,
-                        dev.ip,
-                        dev.hostname,
-                        dev.interface,
-                        dev.band,
-                        oui.vendor(mac),
-                        int(is_random_mac(mac)),
-                        int(sweeps_rule),
-                    ),
-                )
-                if dev.ip:
-                    self._touch("ip_history", mac, "ip", dev.ip, at)
-                if dev.hostname:
-                    self._touch_name(mac, dev.hostname, "router", at)
-                if mac in extra_names:
-                    self._touch_name(mac, extra_names[mac], "rdns", at)
-            offline: list[str] = []
-            if not sweeps_rule:
-                offline = [
-                    r["mac"]
-                    for r in self.db.execute("SELECT mac FROM devices WHERE online = 1")
-                    if r["mac"] not in seen
-                ]
-                self.db.executemany(
-                    "UPDATE devices SET online = 0 WHERE mac = ?", [(m,) for m in offline]
-                )
-            if reservations is not None:
-                self.db.execute("UPDATE devices SET reserved_ip = NULL")
-                for res in reservations:
-                    mac = normalize_mac(res.mac)
-                    self.db.execute(
-                        """
-                        INSERT INTO devices (mac, reserved_ip, vendor, random_mac, online)
-                        VALUES (?, ?, ?, ?, 0)
-                        ON CONFLICT(mac) DO UPDATE SET reserved_ip = excluded.reserved_ip
-                        """,
-                        (mac, res.ip, oui.vendor(mac), int(is_random_mac(mac))),
-                    )
-                    if res.name:
-                        self._touch_name(mac, res.name, "reservation", at)
-            self.db.execute(
-                "INSERT INTO polls(at, driver, model, host, devices) VALUES (?, ?, ?, ?, ?)",
-                (at, info.driver, info.model, info.host, len(devices)),
-            )
-            self._set_meta("router.driver", info.driver)
-            self._set_meta("router.model", info.model)
-            self._set_meta("router.host", info.host)
-            if info.vendor:
-                self._set_meta("router.vendor", info.vendor)
-            if info.firmware:
-                self._set_meta("router.firmware", info.firmware)
-            self._set_meta("last_poll", at)
+                self._merge_polled_device(dev, mac, at, sweeps_rule, extra_names)
+            # An empty client table is a router that said nothing, not an empty LAN (this
+            # machine is a client of it): nobody goes offline because of it. Presence is the
+            # sweeps' business anyway; this rule only covers an inventory with no fresh sweep.
+            offline = [] if sweeps_rule or not devices else self._mark_offline(seen)
+            # [] is "the router has none" only when the poll was readable: an empty reservation
+            # table next to an empty client table looks like a poll that read nothing, and
+            # must not wipe the reservations the inventory holds. (None: the read failed.)
+            if reservations is not None and (reservations or devices):
+                self._replace_reservations(reservations, at)
+            self._record_router(info, len(devices), at)
         return PollResult(at=at, seen=len(seen), new=new, went_offline=offline)
+
+    def _merge_polled_device(
+        self, dev: Device, mac: str, at: str, sweeps_rule: bool, extra_names: dict[str, str]
+    ) -> None:
+        self.db.execute(
+            """
+            INSERT INTO devices (mac, first_seen, last_seen, online, ip, hostname,
+                                 interface, band, vendor, random_mac)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(mac) DO UPDATE SET
+                first_seen = COALESCE(devices.first_seen, excluded.first_seen),
+                last_seen = excluded.last_seen,
+                online = CASE WHEN ? THEN devices.online ELSE 1 END,
+                ip = COALESCE(excluded.ip, devices.ip),
+                hostname = COALESCE(excluded.hostname, devices.hostname),
+                interface = excluded.interface,
+                band = excluded.band,
+                vendor = COALESCE(excluded.vendor, devices.vendor),
+                random_mac = excluded.random_mac
+            """,
+            (
+                mac,
+                at,
+                at,
+                0 if sweeps_rule else 1,
+                dev.ip,
+                dev.hostname,
+                dev.interface,
+                dev.band,
+                oui.vendor(mac),
+                int(is_random_mac(mac)),
+                int(sweeps_rule),
+            ),
+        )
+        if dev.ip:
+            self._touch("ip_history", mac, "ip", dev.ip, at)
+        if dev.hostname:
+            self._touch_name(mac, dev.hostname, "router", at)
+        if mac in extra_names:
+            self._touch_name(mac, extra_names[mac], "rdns", at)
+
+    def _mark_offline(self, seen: set[str]) -> list[str]:
+        """Every device the inventory holds online that this poll did not list goes offline."""
+        offline = [
+            r["mac"]
+            for r in self.db.execute("SELECT mac FROM devices WHERE online = 1")
+            if r["mac"] not in seen
+        ]
+        self.db.executemany("UPDATE devices SET online = 0 WHERE mac = ?", [(m,) for m in offline])
+        return offline
+
+    def _replace_reservations(self, reservations: list[Reservation], at: str) -> None:
+        self.db.execute("UPDATE devices SET reserved_ip = NULL")
+        for res in reservations:
+            mac = normalize_mac(res.mac)
+            self.db.execute(
+                """
+                INSERT INTO devices (mac, reserved_ip, vendor, random_mac, online)
+                VALUES (?, ?, ?, ?, 0)
+                ON CONFLICT(mac) DO UPDATE SET reserved_ip = excluded.reserved_ip
+                """,
+                (mac, res.ip, oui.vendor(mac), int(is_random_mac(mac))),
+            )
+            if res.name:
+                self._touch_name(mac, res.name, "reservation", at)
+
+    def _record_router(self, info: RouterInfo, count: int, at: str) -> None:
+        self.db.execute(
+            "INSERT INTO polls(at, driver, model, host, devices) VALUES (?, ?, ?, ?, ?)",
+            (at, info.driver, info.model, info.host, count),
+        )
+        self._set_meta("router.driver", info.driver)
+        self._set_meta("router.model", info.model)
+        self._set_meta("router.host", info.host)
+        if info.vendor:
+            self._set_meta("router.vendor", info.vendor)
+        if info.firmware:
+            self._set_meta("router.firmware", info.firmware)
+        self._set_meta("last_poll", at)
 
     def _touch(self, table: str, mac: str, column: str, value: str, at: str) -> None:
         self.db.execute(
@@ -800,8 +856,13 @@ class Inventory:
                 out.append(GatewaySighting(mac, vendor, str(r["updated_at"] or "")))
         return out
 
-    def gateway_change(self, mac: str | None) -> GatewayChange | None:
+    def gateway_change(
+        self, mac: str | None, own_macs: Collection[str] = ()
+    ) -> GatewayChange | None:
         """Compare the default gateway's MAC now (from the ARP table) with the history.
+
+        ``own_macs``: the MACs the router that owns ``mac`` reported of itself at login (its
+        stored entry): two of them are one box however far apart they are numbered.
 
         None: there is nothing to compare, or it is the same box (also under another of its
         interface MACs). Otherwise the gateway was swapped: ``recorded`` tells whether a
@@ -812,9 +873,14 @@ class Inventory:
             return None
         now = normalize_mac(mac)
         vendor = oui.vendor(now)
-        if not _same_box(now, history[0].mac):
+        own = {normalize_mac(m) for m in own_macs} | {now}
+
+        def same(a: str, b: str) -> bool:
+            return _same_box(a, b) or (a in own and b in own)
+
+        if not same(now, history[0].mac):
             return GatewayChange(now, vendor, history[0], recorded=False)
-        older = next((g for g in history[1:] if not _same_box(now, g.mac)), None)
+        older = next((g for g in history[1:] if not same(now, g.mac)), None)
         return GatewayChange(now, vendor, older, recorded=True) if older else None
 
     def record_uptime(self, host: str, uptime_s: int, at: str | None = None) -> None:
@@ -1049,40 +1115,20 @@ class Inventory:
 
         A Home Assistant device groups the MACs it lists with the MAC it was matched to (by
         host or device id: a Chromecast's registered MAC and the private one it uses on
-        Wi-Fi); the primary is the member seen online most recently."""
+        Wi-Fi); the primary is the member seen online most recently. So are the MACs a router
+        reported of itself at login (``router`` fact)."""
         present = set(macs)
         out: dict[str, str] = {}
         rows = rows or {}
-
-        def best(members: list[str]) -> str:
-            """The member online now, else the one seen last (ties: the listed order)."""
-
-            def seen(m: str) -> str:
-                return str(rows[m]["last_seen"] or "") if m in rows else ""
-
-            def offline(m: str) -> bool:
-                return not (m in rows and rows[m]["online"])
-
-            return min(sorted(members, key=seen, reverse=True), key=offline)
-
         own_present = [m for m in own if m in present]
-        if own_present:
-            primary = own_present[0]  # local_interfaces() lists the default-route NIC first
-            for m in own_present:
-                out[m] = primary
+        # local_interfaces() lists the default-route NIC first
+        out.update(dict.fromkeys(own_present, own_present[0]) if own_present else {})
         for mac, f in facts.items():
-            net = f.get("net") or {}
-            other = net.get("same_device_as")
-            if isinstance(other, str) and other in present and mac in present:
-                out.setdefault(mac, other)
-                out.setdefault(other, other)
-            ha = f.get("ha") or {}
-            ha_macs = [m for m in ha.get("macs") or [] if m in present]
-            if mac in present and mac not in ha_macs and ha.get("matched") in ("host", "id"):
-                ha_macs.append(mac)
-            if len(ha_macs) > 1 and mac in ha_macs:
-                primary = best(ha_macs)
-                for member in ha_macs:
+            if mac not in present:
+                continue
+            for members, fixed_primary in _named_groups(mac, f, present):
+                primary = fixed_primary or _best_member(members, rows)
+                for member in members:
                     out.setdefault(member, primary)
         return out
 

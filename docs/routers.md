@@ -121,7 +121,9 @@ access point / network gear; the default gateway; and web hosts whose GET-only d
 matches. An address the inventory remembers is only a hint: the LAN is asked which MAC answers
 there, and a box that is not the one the inventory described is not offered. Login state:
 `none`, `stored` (a login is stored; not tried), `stale`, `stored, not on the LAN`; with
-`--check` the stored login is tried once and the state is `ok` or `stored-but-failing`. `--list`
+`--check` the stored login is tried once and the state is `ok` or `stored-but-failing`. A login
+that cannot be sent at all (a FRITZ!Box entry with no user name) is `incomplete`, never
+`stored-but-failing`; `router login --user <name>` completes it. `--list`
 alone sends no login (a Huawei login ends the browser's admin session, and a wrong password
 spends one of its three attempts). A router netprint recognises but no driver speaks is listed
 as `no driver (netprint says: …)` and skipped (an issue link is printed).

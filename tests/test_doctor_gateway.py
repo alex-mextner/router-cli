@@ -309,3 +309,57 @@ def test_the_doctor_still_works_when_the_host_is_not_a_known_router(
     driver = row(data, "driver")
     assert code == 7 and driver["ok"] is False and "could not tell which router" in driver["detail"]
     assert "--driver" in driver["fix"]
+
+
+# ── a repair command names what the user typed ──────────────────────────────
+HTTPS_GATEWAY = f"https://{GATEWAY}:8443"
+
+
+def test_the_login_hint_for_a_box_without_credentials_keeps_the_typed_scheme_and_user(
+    lan: Lan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lan.fake.base_url = HTTPS_GATEWAY
+    code = cli.main(["doctor", "--host", HTTPS_GATEWAY, "--user", "ops", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert code == 8
+    fix = row(data, "credentials")["fix"]
+    assert fix == f"run `router login --host {HTTPS_GATEWAY} --user ops`"
+
+
+def test_the_login_hint_names_a_typed_address_and_stays_plain_for_the_gateway(
+    lan: Lan, fakelan: FakeLan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _code, data = run_doctor(capsys)  # --host 192.168.0.1: the address is what the user typed
+    assert row(data, "credentials")["fix"] == f"run `router login --host {GATEWAY}`"
+    fakelan.gateway_ip = GATEWAY
+    cli.main(["doctor", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert row(data, "credentials")["fix"] == "run `router login`"
+
+
+def test_the_repair_for_a_stored_driver_the_box_contradicts_keeps_scheme_and_user(
+    lan: Lan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    credentials.store(NEW_HUAWEI, "ubee_evw32c", "admin", "old-ubee-password")
+    lan.fake.base_url = HTTPS_GATEWAY
+    cli.main(["doctor", "--host", HTTPS_GATEWAY, "--user", "ops", "--json"])
+    fix = row(json.loads(capsys.readouterr().out), "driver")["fix"]
+    assert f"router login --driver huawei_hg8xxx --host {HTTPS_GATEWAY} --user ops" in fix
+    assert f"`router detect --host {HTTPS_GATEWAY}` shows what answers" in fix
+
+
+def test_a_gateway_answering_under_a_mac_its_login_reported_is_not_called_replaced(
+    lan: Lan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The inventory knew the Ubee under one MAC; the box now shows another that is far from it
+    by number, but the login stored for it lists both: one box, not a swap."""
+    with Inventory(lan.db) as inv:  # the gateway under its first MAC, polled as the same family
+        inv.record_discovery(
+            [Sighting(OLD_UBEE, GATEWAY, facts={"net": {"gateway": 1}})],
+            at="2026-10-07T19:21:13+00:00",
+        )
+        inv.record_poll(RouterInfo("huawei_hg8xxx", GATEWAY, "HG"), [], None)
+    credentials.store(NEW_HUAWEI, "huawei_hg8xxx", "root", "secret", macs=[OLD_UBEE])
+    _code, data = run_doctor(capsys)
+    gateway = row(data, "gateway")
+    assert gateway["ok"] is True and "replaced" not in gateway["detail"]

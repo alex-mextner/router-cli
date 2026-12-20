@@ -338,7 +338,7 @@ def test_a_command_run_with_a_stored_driver_the_box_contradicts_ends_in_the_doct
         "Huawei HG8145X6-6Te (driver huawei_hg8xxx)"
     ) in err
     assert "fix:  run `router login --driver huawei_hg8xxx --host 192.168.0.1 --user root`" in err
-    assert "the command failed with: GET http://192.168.0.1/" in err and "HTTP 403" in err
+    assert "the stored credential belongs to the old device and was not tried" in err
     assert lan.sent == [] and lan.logins == 0  # reads only: no login was sent to the new box
 
 
@@ -383,10 +383,16 @@ def test_a_failure_of_the_driver_that_does_answer_is_shown_as_it_is(
 def test_a_host_that_stops_answering_during_the_look_keeps_the_original_error(
     old: HuaweiFake, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def down(*_: object) -> None:
+    asked = 0
+
+    def down_after_the_first_look(*_: object) -> tuple[str, str]:
+        nonlocal asked
+        asked += 1
+        if asked == 1:  # the guard before the stored login: it is told what it was saved for
+            return "ubee_evw32c", "EVW32C"
         raise NetworkError(what=f"could not reach {HOST}", why="timed out", how="check the cable")
 
-    monkeypatch.setattr(_common.drivers, "detect", down)
+    monkeypatch.setattr(_common.drivers, "detect", down_after_the_first_look)
     assert cli.main(["status"]) == 10
     err = capsys.readouterr().err
     assert "HTTP 403" in err and "is saved for this host" not in err

@@ -33,7 +33,7 @@ checks of :mod:`router_cli.diagnostics.check_inventory`, whose findings say so i
     Called only with active probes (it sends GETs to each node) and only when the inventory
     exists, so the inventory is never created as a side effect. ``login=True`` makes it open
     one admin session per node that has a password stored for exactly that node.
-``router_cli.inventory.Inventory.gateway_change(mac) -> change | None``
+``router_cli.inventory.Inventory.gateway_change(mac, own_macs) -> change | None``
     ``change.mac``, ``change.vendor``, ``change.previous`` (``mac``, ``vendor``,
     ``last_seen``) or None, and ``change.recorded``. Read from the existing inventory only.
 ``router_cli.drivers.get(name)`` and ``driver.status()`` / ``driver.read_area(name)``
@@ -64,7 +64,6 @@ from .._errors import (
     EXIT_OK,
     RouterCliError,
     RouterError,
-    UnsupportedError,
     UsageError,
 )
 from ..diagnostics import devices
@@ -83,8 +82,9 @@ from ..diagnostics.findings import (
 )
 from ..diagnostics.system import RealSystem, System
 from ..drivers.base import BaseDriver
-from ..http import HttpTransport, normalize_base
+from ..http import normalize_base
 from ..inventory import Inventory
+from ..lan import world as _world
 from . import _common as C
 
 NAME = "diagnose"
@@ -178,7 +178,7 @@ class _Change(Protocol):
 
 
 class _History(Protocol):
-    def gateway_change(self, mac: str | None) -> _Change | None: ...
+    def gateway_change(self, mac: str | None, own_macs: Sequence[str] = ()) -> _Change | None: ...
     def close(self) -> None: ...
 
 
@@ -268,7 +268,7 @@ def _gateway_findings(facts: Facts, inventory: Path) -> list[Finding] | None:
     except sqlite3.Error:
         return None
     try:
-        change = history.gateway_change(mac)
+        change = history.gateway_change(mac, routers.stored_macs(mac))
     finally:
         history.close()
     return [] if change is None else [_swap_finding(facts, change)]
@@ -321,7 +321,7 @@ def _area(driver: BaseDriver, name: str, unavailable: list[str]) -> Mapping[str,
         return None
     try:
         return driver.read_area(name)
-    except (RouterError, UnsupportedError) as exc:  # a page that differs: say so, keep the rest
+    except RouterError as exc:  # a page that differs: say so, keep the rest
         unavailable.append(f"{name}: {exc.what}")
         return None
 
@@ -346,30 +346,6 @@ def _gateway_report(facts: Facts, driver: BaseDriver) -> devices.DeviceReport:
     )
 
 
-def _not_this_box(driver: str, host: str, transport: HttpTransport) -> UnsupportedError:
-    """The stored driver does not recognise the device at ``host``. Say what does — the
-    verdict and the ``router login`` that fixes it, as ``router doctor`` words them — and that
-    the stored password was not tried."""
-    try:
-        found = drivers.detect(transport)
-    except RouterCliError:
-        found = None
-    verdict = C.judge_driver(host, (driver, "credentials.json"), found, swapped=False)
-    if verdict.name is None:  # another driver recognises it: the gateway was replaced
-        return UnsupportedError(
-            what=verdict.detail,
-            why="the stored credential belongs to the old device and was not tried",
-            how=verdict.fix,
-        )
-    return UnsupportedError(
-        what=f"the stored driver {driver} is not what answers at {host}",
-        why="its GET-only detection does not recognise the device there, so the stored "
-        "credential was not tried",
-        how=f"`router detect --host {host}` names the driver; `router login --driver <it> "
-        f"--host {host}` stores a credential for the new box",
-    )
-
-
 def _read_stored(facts: Facts, host: str) -> devices.DeviceReport | None:
     saved = routers.entry_for_host(host)  # the login of the router with the MAC answering there
     base = saved.base_for(host) if saved else normalize_base(host)
@@ -380,9 +356,9 @@ def _read_stored(facts: Facts, host: str) -> devices.DeviceReport | None:
     secret = credentials.password_for(saved.mac, cls.name, user) if user else None
     if not secret:
         return None
-    transport = HttpTransport(base, timeout=LOGIN_TIMEOUT_S)
-    if cls.probe(transport) is None:  # GET-only; a password is never tried on another box
-        raise _not_this_box(cls.name, host, transport)
+    transport = _world.WORLD.transport(base, LOGIN_TIMEOUT_S)
+    # GET-only detection must name the stored driver: a password is never tried on another box
+    C.require_detected(cls.name, host, transport)
     pair = (user, secret)
     driver = cls(transport, lambda: pair)
     try:
