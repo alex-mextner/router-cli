@@ -12,6 +12,7 @@ from .._errors import NetworkError, RouterCliError, unknown_item
 from ..http import HttpRequest, Transport
 from .base import BaseDriver, Capability
 from .huawei_hg8xxx import HuaweiHG8xxx
+from .mikrotik import MikroTik
 from .miwifi import MiWiFi
 from .openwrt import OpenWrt
 from .tp_link import TpLink
@@ -27,6 +28,9 @@ DRIVERS: dict[str, type[BaseDriver]] = {
     # before OpenWrt: its probe is a loose LuCI match; TP-Link's needs the web UI's own script
     # names or /userRpm paths, which no other family's page carries
     TpLink.name: TpLink,
+    # RouterOS answers `/` with its own WebFig page, not LuCI: no overlap, but still before
+    # OpenWrt's loose match
+    MikroTik.name: MikroTik,
     OpenWrt.name: OpenWrt,
 }
 
@@ -48,6 +52,9 @@ ALIASES: dict[str, str] = {
     "tplink": "tp_link",
     "tp-link": "tp_link",
     "archer": "tp_link",
+    "routeros": "mikrotik",
+    "ros": "mikrotik",
+    "mikrotik-routeros": "mikrotik",
 }
 
 

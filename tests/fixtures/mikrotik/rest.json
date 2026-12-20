@@ -1,0 +1,72 @@
+{
+  "system/resource": {
+    "architecture-name": "arm64",
+    "board-name": "hAP ax^2",
+    "build-time": "2024-01-02 03:04:05",
+    "cpu": "ARM64",
+    "cpu-count": "4",
+    "cpu-frequency": "1800",
+    "cpu-load": "7",
+    "free-hdd-space": "100000000",
+    "free-memory": "687116288",
+    "platform": "MikroTik",
+    "total-hdd-space": "134217728",
+    "total-memory": "1073741824",
+    "uptime": "1w2d3h4m5s",
+    "version": "7.12.1 (stable)"
+  },
+  "system/identity": {"name": "synthetic-router"},
+  "system/routerboard": {
+    "routerboard": "true",
+    "board-name": "hAP ax^2",
+    "model": "C52iG-5HaxD2HaxD",
+    "revision": "r2",
+    "serial-number": "SYN0000001",
+    "firmware-type": "ipq6000",
+    "current-firmware": "7.12.1",
+    "upgrade-firmware": "7.12.1"
+  },
+  "interface": [
+    {".id": "*1", "name": "ether1", "type": "ether", "mtu": "1500", "mac-address": "02:00:00:00:10:02", "running": "true", "disabled": "false"},
+    {".id": "*2", "name": "ether2", "type": "ether", "mtu": "1500", "mac-address": "02:00:00:00:10:03", "running": "true", "disabled": "false"},
+    {".id": "*3", "name": "wifi1", "type": "wifi", "mtu": "1500", "mac-address": "02:00:00:00:10:04", "running": "true", "disabled": "false"},
+    {".id": "*4", "name": "wifi2", "type": "wifi", "mtu": "1500", "mac-address": "02:00:00:00:10:05", "running": "true", "disabled": "false"},
+    {".id": "*5", "name": "bridge", "type": "bridge", "mtu": "1500", "mac-address": "02:00:00:00:10:01", "running": "true", "disabled": "false"},
+    {".id": "*6", "name": "vlan10", "type": "vlan", "mtu": "1500", "mac-address": "02:00:00:00:10:01", "running": "true", "disabled": "false"},
+    {".id": "*7", "name": "lo", "type": "loopback", "mtu": "65536", "mac-address": "00:00:00:00:00:00", "running": "true", "disabled": "false"}
+  ],
+  "ip/address": [
+    {".id": "*1", "address": "10.99.0.20/24", "interface": "ether1", "actual-interface": "ether1", "network": "10.99.0.0", "dynamic": "true", "disabled": "false", "invalid": "false"},
+    {".id": "*2", "address": "10.7.0.1/24", "interface": "bridge", "actual-interface": "bridge", "network": "10.7.0.0", "dynamic": "false", "disabled": "false", "invalid": "false", "comment": "defconf"}
+  ],
+  "ip/dhcp-client": [
+    {".id": "*1", "interface": "ether1", "status": "bound", "address": "10.99.0.20/24", "gateway": "10.99.0.1", "dhcp-server": "10.99.0.1", "primary-dns": "10.99.0.2", "secondary-dns": "10.99.0.3", "expires-after": "9m46s", "disabled": "false"}
+  ],
+  "ip/route": [
+    {".id": "*1", "dst-address": "0.0.0.0/0", "gateway": "10.99.0.1", "immediate-gw": "10.99.0.1%ether1", "distance": "1", "active": "true", "dynamic": "true", "dhcp": "true", "routing-table": "main"},
+    {".id": "*2", "dst-address": "10.7.0.0/24", "gateway": "bridge", "immediate-gw": "bridge", "distance": "0", "active": "true", "dynamic": "true", "routing-table": "main"}
+  ],
+  "ip/arp": [
+    {".id": "*1", "address": "10.99.0.1", "mac-address": "02:00:00:00:30:01", "interface": "ether1", "status": "reachable", "dynamic": "true", "disabled": "false", "invalid": "false"},
+    {".id": "*2", "address": "10.7.0.21", "mac-address": "02:00:00:00:21:01", "interface": "bridge", "status": "reachable", "dynamic": "true", "disabled": "false", "invalid": "false"},
+    {".id": "*3", "address": "10.7.0.101", "mac-address": "02:00:00:00:21:02", "interface": "bridge", "status": "reachable", "dynamic": "true", "disabled": "false", "invalid": "false"},
+    {".id": "*4", "address": "10.7.0.102", "mac-address": "02:00:00:00:21:03", "interface": "bridge", "status": "stale", "dynamic": "true", "disabled": "false", "invalid": "false"},
+    {".id": "*5", "address": "10.7.0.200", "interface": "bridge", "status": "failed", "dynamic": "true", "disabled": "false", "invalid": "false"},
+    {".id": "*6", "address": "10.7.0.103", "mac-address": "02:00:00:00:21:05", "interface": "bridge", "status": "reachable", "dynamic": "true", "disabled": "false", "invalid": "true"}
+  ],
+  "ip/dhcp-server/lease": [
+    {".id": "*1", "address": "10.7.0.21", "mac-address": "02:00:00:00:21:01", "client-id": "1:2:0:0:0:21:1", "server": "dhcp1", "status": "bound", "active-address": "10.7.0.21", "active-mac-address": "02:00:00:00:21:01", "host-name": "nas-host", "comment": "nas", "dynamic": "false", "disabled": "false", "expires-after": "8m12s"},
+    {".id": "*2", "address": "10.7.0.101", "mac-address": "02:00:00:00:21:02", "server": "dhcp1", "status": "bound", "active-address": "10.7.0.101", "active-mac-address": "02:00:00:00:21:02", "host-name": "phone", "dynamic": "true", "disabled": "false", "expires-after": "9m46s"},
+    {".id": "*3", "address": "10.7.0.102", "mac-address": "02:00:00:00:21:03", "server": "dhcp1", "status": "bound", "active-address": "10.7.0.102", "active-mac-address": "02:00:00:00:21:03", "host-name": "tablet", "dynamic": "true", "disabled": "false", "expires-after": "3m1s"},
+    {".id": "*4", "address": "10.7.0.40", "mac-address": "02:00:00:00:21:04", "server": "all", "status": "waiting", "comment": "printer", "dynamic": "false", "disabled": "false"},
+    {".id": "*5", "address": "10.7.0.41", "mac-address": "02:00:00:00:21:06", "server": "all", "status": "waiting", "comment": "off", "dynamic": "false", "disabled": "true"}
+  ],
+  "ip/neighbor": [
+    {".id": "*1", "address": "10.7.0.2", "address4": "10.7.0.2", "mac-address": "02:00:00:00:40:01", "identity": "switch-lab", "platform": "MikroTik", "board": "CRS305-1G-4S+", "version": "7.11 (stable)", "interface": "bridge", "uptime": "1d", "age": "5s"}
+  ],
+  "interface/wifi/registration-table": [
+    {".id": "*1", "interface": "wifi1", "ssid": "synthetic-5g", "mac-address": "02:00:00:00:21:02", "uptime": "1h2m3s", "signal": "-48", "band": "5ghz-ax", "tx-rate": "866700000", "rx-rate": "866700000", "auth-type": "wpa3-psk"},
+    {".id": "*2", "interface": "wifi2", "ssid": "synthetic-2g", "mac-address": "02:00:00:00:21:03", "uptime": "5m", "signal": "-61", "band": "2ghz-ax", "auth-type": "wpa2-psk"},
+    {".id": "*3", "interface": "wifi2", "ssid": "synthetic-2g", "mac-address": "02:00:00:00:21:07", "uptime": "12s", "signal": "-70", "band": "2ghz-n", "dhcp-address": "10.7.0.107", "dhcp-hostname": "sensor"}
+  ]
+}

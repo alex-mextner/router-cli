@@ -40,8 +40,10 @@ SESSION COOKIES (opt-in)
     whose firmware keys its session on a cookie (Huawei ONTs) sets ``HttpTransport.cookies``
     to a ``CookieJar``; from then on every answer's Set-Cookie is kept and sent back. Left at
     ``None`` (the default) no cookie is ever stored or sent. ``HttpRequest.headers`` adds
-    plain request headers (a Referer the firmware checks); they never appear in dry-run
-    output, so nothing secret may travel there that is not already a field.
+    plain request headers (a Referer the firmware checks, a REST API's Basic ``Authorization``);
+    they never appear in dry-run output, so nothing there may be shown by ``to_dict`` or
+    ``render_requests``, and an ``Authorization`` header is dropped on a redirect to another
+    origin.
 """
 
 from __future__ import annotations
@@ -95,7 +97,7 @@ class HttpRequest:
 
     @property
     def content_type(self) -> str:
-        if self.method == "GET":
+        if self.method == "GET" or (self.method == "DELETE" and not self.body()):
             return ""
         return JSON if self.json_body is not None else FORM
 
@@ -138,7 +140,7 @@ class HttpRequest:
             "url": base_url + self.path,
             "kind": self.kind,
         }
-        if self.method != "GET":
+        if self.content_type:
             out["content_type"] = self.content_type
             if self.json_body is not None:
                 out["json"] = self.shown_json(show_secrets)
@@ -222,7 +224,12 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
             check_path(new.path)
         if old.scheme == "http" and new.scheme == "https" and old.hostname == new.hostname:
             raise _UpgradeToHttps(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and (old.scheme, old.netloc) != (new.scheme, new.netloc):
+            # urllib copies every header to the new request; a router's Basic credentials must
+            # not follow a redirect to another host, port or (downgrade) scheme
+            redirected.remove_header("Authorization")
+        return redirected
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -299,17 +306,21 @@ class HttpTransport:
             )
         return self._do(request)
 
-    def _do(self, request: HttpRequest, upgraded: bool = False) -> str:
-        url = self.base_url + request.path
+    def _urllib_request(self, request: HttpRequest, url: str) -> urllib.request.Request:
         data = request.body() if request.method != "GET" else None
+        if request.method == "DELETE" and not data:
+            data = None  # urllib adds a form Content-Type to any body, even an empty one
         req = urllib.request.Request(url, data=data, method=request.method)
         req.add_header("User-Agent", self.user_agent)
         if self.host_header:
             req.add_header("Host", self.host_header)
-        if data is not None:
+        if data:  # a bodiless DELETE says no Content-Type
             req.add_header("Content-Type", request.content_type)
         for name, value in request.headers:
             req.add_header(name, value)
+        return req
+
+    def _opener(self, url: str) -> urllib.request.OpenerDirector:
         # With a forced Host header a redirect would name that host (``https://localhost/``):
         # never followed, it surfaces as an HTTP error instead.
         handlers: list[urllib.request.BaseHandler] = [
@@ -320,7 +331,30 @@ class HttpTransport:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         if self.cookies is not None:
             handlers.append(urllib.request.HTTPCookieProcessor(self.cookies))
-        opener = urllib.request.build_opener(*handlers)
+        return urllib.request.build_opener(*handlers)
+
+    def _upgrade_base(self, exc: _UpgradeToHttps, url: str, upgraded: bool) -> str:
+        """The HTTPS base URL a same-host http -> https redirect names. Only the request's own
+        upgrade on its own host is replayed; a chain that left the host, or that went https ->
+        http -> https, must not re-send the original request (and its headers)."""
+        if upgraded:
+            raise NetworkError(
+                what=f"{self.base_url} keeps redirecting to HTTPS", why=exc.url, how=""
+            ) from None
+        parts = urllib.parse.urlsplit(exc.url)
+        origin = urllib.parse.urlsplit(url)
+        if parts.hostname != origin.hostname or origin.scheme != "http":
+            raise NetworkError(
+                what=f"{self.base_url} redirected to {parts.hostname}",
+                why="a redirect to another host is not followed",
+                how="use the router's own address (`--host`)",
+            ) from None
+        return f"https://{parts.netloc}"
+
+    def _do(self, request: HttpRequest, upgraded: bool = False) -> str:
+        url = self.base_url + request.path
+        req = self._urllib_request(request, url)
+        opener = self._opener(url)
         try:
             # codeql[py/full-ssrf]
             # Justified: talking to the router the user named (--host / credentials.json) is
@@ -329,12 +363,7 @@ class HttpTransport:
             with opener.open(req, timeout=self.timeout) as response:
                 raw: bytes = response.read()
         except _UpgradeToHttps as exc:
-            if upgraded:
-                raise NetworkError(
-                    what=f"{self.base_url} keeps redirecting to HTTPS", why=exc.url, how=""
-                ) from None
-            parts = urllib.parse.urlsplit(exc.url)
-            self.base_url = f"https://{parts.netloc}"
+            self.base_url = self._upgrade_base(exc, url, upgraded)
             return self._do(request, upgraded=True)
         except urllib.error.HTTPError as exc:
             raise RouterError(
@@ -382,7 +411,7 @@ def render_requests(requests: list[HttpRequest], base_url: str, show_secrets: bo
     blocks = []
     for req in requests:
         lines = [f"{req.method} {base_url}{req.path}"]
-        if req.method != "GET":
+        if req.content_type:
             lines.append(f"Content-Type: {req.content_type}")
             lines.append("")
             if req.json_body is not None:
