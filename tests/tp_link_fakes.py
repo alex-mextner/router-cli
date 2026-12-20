@@ -17,7 +17,8 @@ import json
 import random
 import re
 import urllib.parse
-from http.cookiejar import CookieJar
+from collections.abc import Callable
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +83,28 @@ def rsa_decrypt(hex_block: str, n: int, d: int) -> bytes:
     return block[block.index(b"\x00", 2) + 1 :]
 
 
+def cookie(name: str, value: str, domain: str = "192.168.0.1") -> Cookie:
+    """A session cookie as a router's ``Set-Cookie`` leaves it in the transport's jar."""
+    return Cookie(
+        version=0,
+        name=name,
+        value=value,
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=False,
+        domain_initial_dot=False,
+        path="/",
+        path_specified=True,
+        secure=False,
+        expires=None,
+        discard=True,
+        comment=None,
+        comment_url=None,
+        rest={},
+    )
+
+
 def http_error(code: int, path: str) -> RouterError:
     return RouterError(what=f"GET {BASE}{path} answered HTTP {code}", why="", how="")
 
@@ -118,14 +141,21 @@ class LuciFake:
         self.served = 0
         # how `login?form=auth` answers: ok, or see _auth(); the RSA-only flavour has no such form
         self.auth_mode = "ok" if aes else "http404"
+        self.auth_answer: dict[str, Any] | None = None  # the data `form=auth` answers instead
+        self.sign_key: list[str] | None = None  # the key `form=auth` offers, not the real one
         self.deny_forms: set[str] = set()  # pages the router answers HTTP 403 for, session or not
         self.write_mode = "apply"  # apply | reject (success: false) | drop (success, not stored)
         self.expire_status = 403  # what a dropped session is answered with ...
         self.expire_code = ""  # ... or, if set, a success:false answer carrying this errorcode
         self.plain_success = False  # answer reads with an unencrypted success (a stand-in router)
         self.lock_seconds = 0  # a locked login: every attempt is refused with this remainTime
+        self.lock_code = ""  # ... or, with no countdown, with this error code
         self.login_http_status = 0  # the login POST itself fails with this HTTP status
         self.empty_write_answer = False  # a live write answered with an empty body
+        self.before_write: Callable[[], None] | None = None  # another admin's edit, mid-write
+        self.cookies = CookieJar()  # HttpTransport.cookies: the login's Set-Cookie lands here
+        self.sets_cookie = True  # the login answer carries `Set-Cookie: sysauth=<stok>` ...
+        self.needs_cookie = True  # ... and a session without it is refused
 
     # ── GET ──────────────────────────────────────────────────────────────────
     def get(self, path: str) -> str:
@@ -163,8 +193,18 @@ class LuciFake:
             return "<html>maintenance</html>"
         if mode == "refused":
             return json.dumps({"success": False, "errorcode": "no such form"})
+        if mode == "list":
+            return self._ok(["not", "an", "object"])
+        if mode == "empty-list":  # LuCI writes an empty table as []
+            return self._ok([])
+        if mode == "busy":
+            return json.dumps({"success": False, "errorcode": "busy"})
         if mode == "empty":
             return self._ok({})
+        if self.auth_answer is not None:
+            return self._ok(self.auth_answer)
+        if self.sign_key is not None:
+            return self._ok({"key": self.sign_key, "seq": SEQ})
         if mode == "partial":
             return self._ok({"key": [format(SIGN_N, "x"), "10001"]})
         return self._ok({"key": [format(SIGN_N, "x"), "10001"], "seq": SEQ})
@@ -198,6 +238,8 @@ class LuciFake:
         self.logins += 1
         if self.login_http_status:
             raise http_error(self.login_http_status, request.path)
+        if self.lock_code:
+            return json.dumps({"success": False, "errorcode": self.lock_code})
         if self.lock_seconds:
             return json.dumps(
                 {
@@ -222,6 +264,8 @@ class LuciFake:
             )
         self.generation += 1
         self.stok = f"{self.generation:02d}" + "ab" * 15
+        if self.sets_cookie:
+            self.cookies.set_cookie(cookie("sysauth", self.stok))
         return self._ok({"stok": self.stok}, encrypt=self.aes)
 
     def _sealed(self, envelope: dict[str, Any]) -> str:
@@ -244,6 +288,10 @@ class LuciFake:
     def _session_refused(self, form: str, stok: str, request: HttpRequest) -> str | None:
         """None while the session is good; else the answer a router gives when it is not."""
         if form in self.deny_forms or not self.stok or stok != self.stok:
+            raise http_error(403, request.path)
+        if self.needs_cookie and not any(
+            c.name == "sysauth" and c.value == self.stok for c in self.cookies
+        ):
             raise http_error(403, request.path)
         if self.expire_after is None or self.served < self.expire_after:
             return None
@@ -281,6 +329,8 @@ class LuciFake:
     def _write(self, form: str, params: dict[str, str], operation: str | None) -> str:
         assert operation is None, "a write names its operation in the body only"
         self.writes.append(params)
+        if self.before_write is not None:
+            self.before_write()
         if self.write_mode == "reject":
             return self._sealed({"success": False, "errorcode": "invalid parameters"})
         if self.write_mode == "apply":
@@ -299,6 +349,7 @@ class LegacyFake:
         self.login_pw = login
         self.user = user
         self.login_answer: str | None = None
+        self.root = page("legacy/root.html")
         self.pages: dict[str, str] = {
             name: page(f"legacy/{name}")
             for name in (
@@ -309,16 +360,19 @@ class LegacyFake:
             )
         }
         self.gets: list[str] = []
+        self.get_cookies: list[int] = []  # how many cookies each GET carried
         self.sent: list[HttpRequest] = []
         self.logins = 0
         self.logouts = 0
-        self.expire_next = False
+        self.expire_next = False  # the router drops the session at the next page request ...
+        self.dead = False  # ... and refuses it until the next login
 
     def get(self, path: str) -> str:
         check_path(path)
         self.gets.append(path)
+        self.get_cookies.append(len(list(self.cookies)))
         if path == "/":
-            return page("legacy/root.html")
+            return self.root
         raise http_error(404, path)
 
     def _cookie_ok(self, request: HttpRequest) -> bool:
@@ -336,17 +390,20 @@ class LegacyFake:
             self.logins += 1
             if not self._cookie_ok(request):
                 raise http_error(401, request.path)
+            self.dead = False
             return self.login_answer or page("legacy/login_ok.html")
         prefix = f"/{self.TOKEN}/userRpm/"
         if not request.path.startswith(prefix) or not self._cookie_ok(request):
-            raise http_error(401, request.path)
-        if self.expire_next:
-            self.expire_next = False
             raise http_error(401, request.path)
         name = request.path.removeprefix(prefix)
         if name == "LogoutRpm.htm":
             self.logouts += 1
             assert request.kind == "logout"
             return ""
-        assert dict(request.headers)["Referer"] == BASE + request.path
+        if self.expire_next:
+            self.expire_next, self.dead = False, True
+        if self.dead:
+            raise http_error(401, request.path)
+        referer = dict(request.headers)["Referer"]
+        assert referer.startswith(BASE + "/") and self.TOKEN not in referer, "no token in Referer"
         return self.pages.get(name, self.pages.get(name.split("?")[0], ""))
