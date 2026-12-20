@@ -37,7 +37,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .. import credentials, fingerprint, ha_registry
+from .. import credentials, fingerprint, ha_registry, routers
 from .._errors import RouterCliError
 from .._vendor.netprint import MdnsService, Signals, SsdpDevice, classify
 from ..config import db_path
@@ -180,12 +180,14 @@ def _moonraker_info(ip: str) -> dict[str, Any] | None:
     }
 
 
-def _miwifi_hosts() -> list[str]:
+def _miwifi_hosts() -> list[tuple[str, credentials.Entry]]:
+    """(address, stored login) of each stored Xiaomi router that can be found by its MAC
+    without a sweep (this runs inside `discover`, which is itself the last resort of that)."""
     try:
-        routers = credentials.load_file().get("routers") or {}
+        with credentials.no_migration():  # the timer must not probe an address to migrate it
+            return routers.stored_hosts("miwifi")
     except RouterCliError:
         return []
-    return [h for h, e in routers.items() if isinstance(e, dict) and e.get("driver") == "miwifi"]
 
 
 def _known_mesh_nodes() -> list[str]:
@@ -217,11 +219,9 @@ def _collect_miwifi(
     covered: set[str] = set()
     fallback: tuple[str, str] | None = None
     targets: list[tuple[str, str, str | None, tuple[str, str] | None]] = []
-    for host in hosts:
-        base = normalize_base(host)
-        entry = credentials.entry(base)
-        user = (entry.username if entry else "") or "admin"
-        targets.append((host, base, None, (base, user)))
+    for host, entry in hosts:
+        user = entry.username or "admin"
+        targets.append((host, normalize_base(host), None, (entry.mac, user)))
     if iface:
         for nmac in known_nodes if known_nodes is not None else _known_mesh_nodes():
             ll = link_local(nmac, iface)

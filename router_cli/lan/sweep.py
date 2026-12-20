@@ -80,7 +80,7 @@ def ping_sweep(
             _drain(sock, replies, wanted)
             time.sleep(gap)
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not wanted <= replies.keys():
             ready, _, _ = select.select([sock], [], [], max(0.0, deadline - time.monotonic()))
             if ready:
                 _drain(sock, replies, wanted)

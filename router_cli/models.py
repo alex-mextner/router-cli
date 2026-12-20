@@ -77,6 +77,10 @@ class RouterInfo:
     firmware: str = ""
     hardware: str = ""
     serial: str = ""
+    # Every MAC the router has on the LAN side, lowercase colon form, the LAN/bridge MAC first
+    # (what ARP shows for its address), then radio BSSIDs and other interface MACs. This is
+    # what `router_cli.credentials` and `router_cli.routers` match a router by.
+    macs: list[str] = field(default_factory=list)
 
 
 @dataclass

@@ -58,7 +58,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from .. import config, credentials, drivers, oui
+from .. import config, credentials, drivers, oui, routers
 from .._errors import (
     EXIT_FINDINGS,
     EXIT_OK,
@@ -372,12 +372,12 @@ def _not_this_box(driver: str, host: str, transport: HttpTransport) -> Unsupport
 
 def _read_stored(facts: Facts, host: str) -> devices.DeviceReport | None:
     base = normalize_base(host)
-    saved = credentials.entry(base)
+    saved = routers.entry_for_host(base)  # the login of the router with the MAC answering there
     if saved is None or not saved.driver:
         return None
     cls = drivers.get(saved.driver)
     user = saved.username or C.DEFAULT_USERS.get(cls.name, "admin")
-    secret = credentials.password_for(base, cls.name, user)
+    secret = credentials.password_for(saved.mac, cls.name, user)
     if not secret:
         return None
     transport = HttpTransport(base, timeout=LOGIN_TIMEOUT_S)

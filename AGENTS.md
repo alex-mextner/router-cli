@@ -19,7 +19,7 @@ runtime dependencies.
 | --- | --- |
 | `cli.py` | dispatcher; commands self-register from `commands/`; a failed command is first offered to `_common.explain_failure`; `_GROUPS` is the `router --help` layout |
 | `commands/` | one file per subcommand (`NAME`, `SUMMARY`, `run(argv) -> int`); `_`-prefixed files are helpers |
-| `commands/_common.py` | shared options, router/driver/user resolution, output, and `run_plan` — the ONLY path a write takes; `judge_driver` (a driver named for a host — `--driver`, `ROUTER_CLI_DRIVER`, the entry saved in credentials.json — against the one whose GET-only probe recognises it) and `explain_failure` (a command that failed with a named driver that is not what answers ends in that verdict and its `router login` fix, not the bare HTTP 403) |
+| `commands/_common.py` | shared options (`add_router_args`: `--router`/selector, `--host`, `--driver`, `--user`, `--all`), router/driver/user resolution (`resolve_target` -> `routers.Target`, resolved once per command), `for_each_router` (`--all`), output, and `run_plan` — the ONLY path a write takes; `judge_driver` (a driver named for a host — `--driver`, `ROUTER_CLI_DRIVER`, the login stored for its MAC — against the one whose GET-only probe recognises it) and `explain_failure` (a command that failed with a named driver that is not what answers ends in that verdict and its `router login` fix, not the bare HTTP 403) |
 | `commands/_area.py`, `_lists.py` | the generic `show / keys / set k=v` and `show / add / rm / clear` commands |
 | `device_selector.py` | device arguments: MAC (any format) / current IP / name or unique prefix, resolved in the local DB |
 | `completion.py` | shell completion engine (introspects each command's argparse parser) + bash/zsh/fish scripts |
@@ -35,7 +35,11 @@ runtime dependencies.
 | `models.py` | normalized dataclasses + MAC/IP helpers; `Status.uptime_s` (seconds since boot, None when the router does not say) and `format_uptime` are the same on every driver |
 | `uptime.py` | pure arithmetic on a router's uptime readings: a boot time per reading, the distinct boots (`boots`), a daily pattern (`daily_time`) — no I/O |
 | `durations.py` | `human_duration`: an elapsed time as `3 h 12 min` (`units=1`: `3 h`) — the one wording in every command's text; `models.format_uptime` is the Ubee's own fixed uptime text |
-| `credentials.py` | `credentials.json` (0600/0700, keyed by host, `default`; an entry belongs to the driver it names, `entry_is_for`), optional OS keyrings |
+| `credentials.py` | `credentials.json` version 2 (0600/0700): keyed by router MAC, no address in it (writes go through `locked()`, a flock; `no_migration()` for the timer and `doctor --no-router`); `macs` (every MAC the router reports), `default` (MAC or name), `pending` / `stale` sections for what an old file could not bind; an entry belongs to the driver it names (`entry_is_for`); optional OS keyrings (item key `driver:<mac>:user`) |
+| `credentials_legacy.py` | the one-time version 1 (IP-keyed) -> 2 migration (`migrate`: ARP/ICMP + GET-only probes; bound / stale / pending; backup `credentials.json.v1.bak` 0600; a keyring password is copied before the entry moves) and `heal` (pending entries retried at the next use) |
+| `addresses.py` | the disposable address cache (`$XDG_CACHE_HOME/router-cli/addresses.json`, `{mac: {ip, seen_at, via}}`) and `locate`: the verified resolution chain cache -> neighbour table -> inventory history -> subnet sweep -> `discover`; every candidate address must answer ARP/ICMP with one of the router's MACs |
+| `routers.py` | a router = MAC identity joined with inventory/netprint (`Router`, `known_routers`); selectors (`matches`/`select`: IP, MAC, name exact/prefix/part, driver, model; ambiguity lists candidates, exit 2); `resolve`/`Target` (`--host` > selector > stored default > gateway); `entry_for_host`, `stored_hosts` (what mesh/discover/diagnose use to find a login by MAC); `candidates` (what `router login` offers: stored + netprint-classified + gateway + driver-probe matches); `learn` (what a login writes to the inventory) |
+| `lan/world.py` | the one seam to the live LAN (`WORLD`: neighbour table, `mac_at` one-probe verification, subnet sweep, `discover`, HTTP transport); tests install `tests/fakelan.py` there |
 | `inventory.py` | SQLite inventory: router polls and LAN sweeps merged, presence/traffic samples, history, stats, multi-MAC grouping, device identity (brand/product/model/location), expected + offline services, gateway history (`gateway_history`, `gateway_change`), routers' uptime readings (`record_uptime`, `uptime_readings`), the HA JSON contract |
 | `mesh/model.py` | Xiaomi mesh health, pure: `InitInfo` / `Topology` (a node's public answers), `AdminFacts` (what a stored login adds), `derive_mode` / `derive_role` (value + CONFIRMED / INFERRED + evidence), `KnownNode`, and the report (`MeshNode`, `MeshFinding`, `MeshReport.to_dict` = the `router mesh --json` contract) |
 | `mesh/admin.py` | the admin-only answers (`get_netmode`, `lan_info`, `lan_dhcp`) parsed tolerantly into `AdminFacts`: network mode, the node's own LAN address, DHCP server on/off, each with the raw key it came from |
@@ -47,7 +51,8 @@ runtime dependencies.
 | `lan/` | LAN discovery without the router: `netinfo` (interfaces, this host's SMBIOS make/model and OS), `sweep` (ICMP + ARP table), `mdns`, `ssdp`, `netbios` |
 | `ha_registry.py` | read-only Home Assistant device registry facts (by MAC, announced device id, host -- also onto a private MAC --, companion-app name; merged across registry devices; areas, firmware) |
 | `commands/discover.py` | `router discover`: one sweep of the LAN into the inventory (the 5-minute timer); mesh placement (IPv6 link-local for a node on a shared address), brand-based attribution on IP conflicts, rescan of devices that came back |
-| `commands/login.py` | `router login`: GET-only look first (`_choose_driver`: a driver the user named is checked against the probes, one merely saved for the address is not trusted; `BaseDriver.preflight` refuses a locked / nearly locked / unspeakable login before the password prompt), hidden prompt or `--password-stdin`, one login, store only on success |
+| `commands/login.py` | `router login`: with no selector every router `routers.candidates` finds (table, `--list`), else the selected / `--host` one; per router a GET-only look first (`_choose_driver`: a driver the user named is checked against the probes, one merely stored is not trusted and the contradiction is printed; `BaseDriver.preflight` refuses a locked / nearly locked / unspeakable login before the password prompt), a working stored login skipped (`--refresh`), hidden prompt or `--password-stdin` (one router), one login, store (by MAC, with the MACs `info()` reports) only on success, shared Xiaomi password offered, inventory taught |
+| `commands/forget.py` | `router forget <router>`: removes a stored login (or a stale / pending one, by its old address); sends nothing |
 | `commands/uptime.py` | `router uptime`: the router's uptime now (`BaseDriver.uptime_s`, the cheapest read), its boot time, and the boots earlier readings of that host show (`--record` keeps this one) |
 | `commands/doctor.py` | `router doctor`: setup checks; the driver row is `_common.judge_driver` (a driver that is not the one that recognises the host is reported with its fix and never run) and `judge_gateway` (a swapped gateway: its MAC vs the inventory's history of gateway MACs, and the driver that recognises it vs the driver of the last router poll) |
 | `commands/mesh.py` | `router mesh`: the table and findings of `drivers.miwifi.mesh_health`, `--json`; exit 0 / 7 (a node silent) / 5 (no node known) |
@@ -76,7 +81,8 @@ runtime dependencies.
   three bad logins and a login ends the other session of that account. The driver reads the
   login page's counters first, never retries, and refuses to spend the last spare attempt.
   Credentials are per driver: `credentials.entry_is_for` keeps an entry saved for one driver
-  (the Ubee that used to be at the address) from being tried on another, and `doctor` never
+  from being tried on another (and an old IP-keyed entry whose address now answers as another
+  vendor is `stale` and never used), and `doctor` never
   runs a configured driver against a host a different driver's probe recognised; a command
   that fails with one (`_common.explain_failure`, from the dispatcher) says the same, with
   the same fix, instead of the old device's bare HTTP 403.
@@ -90,6 +96,24 @@ runtime dependencies.
   the reading as a side effect, and `diagnose` the ones it read with a stored credential (into
   an inventory that exists; it never creates one); neither fails because of it. `watch` reads
   no device and records none.
+- **A login belongs to a MAC, never to an address.** `credentials.json` v2 holds no IP; the
+  address of a router is found again by its MAC (`addresses.locate`) and every candidate is
+  verified (the MAC answering ARP/ICMP there is one of the router's) before it is used: the
+  cache never overrides a mismatch, a miss lists the steps that ran. A login stored for one
+  driver is not tried on another, a `stale` entry (saved for a device an address no longer
+  holds) is never sent anywhere, and a `pending` one (address silent) waits. Commands find a
+  login with `routers.entry_for_host` / `Target.entry`, never by address. `--host` /
+  `ROUTER_CLI_HOST` stays a raw override that also teaches the cache. `RouterInfo.macs`
+  (LAN/bridge MAC first) is how a driver reports the rest of its identity.
+- **Nothing the inventory remembers is trusted as an identity.** `routers.candidates` asks which
+  MAC answers at an inventory address before offering it; `addresses.locate` verifies every
+  candidate (also a swept one; a MAC listed at several addresses is not guessed); a `stale` or
+  `pending` entry is never used; a MAC a device merely reports does not take over another
+  router's entry; migration marks an entry `stale` when the inventory last saw a different box
+  at its address. A redirect to ANOTHER host may not name a logout/reboot/reset page.
+- **Router arguments are selectors.** `--router` / the positional router of `login`, `status`,
+  `devices`, `uptime`, `doctor`, `forget`: IP, MAC, name, driver, model; ambiguity is an error
+  that lists the candidates, `--all` runs on every stored router.
 - **Device arguments are selectors.** Anything that takes a device (`reserve`, `unreserve`,
   `alias`, `scan --ip`, `oui`, MAC lists) resolves it with `device_selector` — MAC in any
   format, current IP, or a name/unique prefix — against the local DB only, and gives the
@@ -129,8 +153,8 @@ runtime dependencies.
 - **The inventory JSON contract is stable.** Keys of `inventory list --json` (see
   `inventory.py` docstring) are consumed by a Home Assistant dashboard. Add fields only after
   agreeing with its consumer; never rename or drop one.
-- **`router.host` / `RouterInfo.host` is the bare host** (`192.168.0.1`), the same key
-  `credentials.json` uses.
+- **`router.host` / `RouterInfo.host` is the bare host** (`192.168.0.1`): where the router was
+  reached, not an identity (that is `RouterInfo.macs`).
 - **Every failure is a `RouterCliError`** subclass with what/why/how and a stable exit code.
 - **Stdlib only.** Do not add a runtime dependency.
 - **`diagnose` / `watch` change nothing on the network.** `--no-active` sends nothing (no ping,
@@ -140,6 +164,15 @@ runtime dependencies.
   stored credential is used only after the driver's GET-only detection recognises the device
   (never on another box), with one login attempt per run. Every probe and OS read goes through
   `diagnostics.system.System` / `collect.Probes`, so tests use fakes (no network, no root).
+
+## Tests run on a fake LAN
+
+`tests/conftest.py` gives every test private config / data / cache directories (so no test can
+read or write the owner's `credentials.json` or inventory) and an EMPTY `tests/fakelan.py`
+`FakeLan` installed as `lan.world.WORLD`: a test adds devices (`fakelan.add(ip, mac, transport)`
+with a Huawei/Xiaomi/... fake transport), moves them (`fakelan.move`: a DHCP renew), silences
+them, and reads the probes the tool sent (`fakelan.calls`). Nothing sleeps or touches a socket.
+Store a login with `credentials.store(<mac>, ...)`, never by address.
 
 ## Test fixtures are synthetic — keep them that way
 

@@ -87,17 +87,14 @@ def _read_database(inventory: Inventory | None, found: KnownNodes, now: float) -
 
 
 def _credential_hosts() -> list[str]:
-    from .. import credentials
+    """The addresses of the stored Xiaomi routers, found again by their MACs (cache,
+    neighbour table, inventory; never a sweep)."""
+    from .. import routers
 
     try:
-        routers = credentials.load_file().get("routers") or {}
+        hosts = [ip for ip, _entry in routers.stored_hosts("miwifi", last_known=True)]
     except RouterCliError:
         return []
-    hosts = [
-        credentials.host_key(host)
-        for host, entry in routers.items()
-        if isinstance(entry, dict) and entry.get("driver") == "miwifi"
-    ]
     return [host for host in hosts if HOST_RE.match(host)]
 
 

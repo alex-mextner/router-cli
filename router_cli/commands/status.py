@@ -3,6 +3,7 @@ link on fibre ones."""
 
 from __future__ import annotations
 
+import argparse
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -99,8 +100,12 @@ def _print_status(driver_name: str, status: Status) -> None:
 
 def run(argv: list[str]) -> int:
     p = C.parser(NAME, SUMMARY, epilog=C.driver_epilog(EPILOG))
-    C.add_router_args(p)
+    C.add_router_args(p, positional=True, all_=True)
     args = p.parse_args(argv)
+    return C.for_each_router(args, _one) if args.all else _one(args)
+
+
+def _one(args: argparse.Namespace) -> int:
     driver = C.open_driver(args)
     driver.require(Capability.STATUS)
     status = driver.status()

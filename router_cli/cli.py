@@ -49,7 +49,7 @@ _COMMAND_COLUMN = 16
 _EXAMPLE_COLUMN = 44
 
 _GROUPS = (
-    ("setup", ("login", "logout", "doctor", "detect", "drivers", "install-skill", "completion")),
+    ("setup", ("login", "forget", "doctor", "detect", "drivers", "install-skill", "completion")),
     ("look", ("status", "uptime", "devices", "leases", "wan", "cm", "telephony")),
     ("troubleshoot", ("diagnose", "watch", "mesh")),
     ("inventory", ("inventory", "discover", "scan", "alias", "oui")),
@@ -59,7 +59,7 @@ _GROUPS = (
 )
 
 _GETTING_STARTED = (
-    ("router login", "store the admin password (prompted)"),
+    ("router login", "log into every router on the LAN (prompted)"),
     ("router doctor", "check everything"),
     ("router devices", "who is connected"),
     ("router reserve <device> [ip] --dry-run", "pin an IP; see the exact request"),

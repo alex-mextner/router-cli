@@ -5,16 +5,32 @@ THE FILE (primary store)
     ``ROUTER_CLI_CONFIG_DIR`` overrides the directory)::
 
         {
+          "version": 2,
           "routers": {
-            "192.168.0.1": {"driver": "ubee_evw32c", "username": "admin", "password": "..."}
+            "02:00:00:00:00:01": {"name": "gateway", "macs": ["02:00:00:00:00:01"],
+                                  "driver": "huawei_hg8xxx", "username": "root",
+                                  "password": "..."}
           },
-          "default": "192.168.0.1"
+          "default": "02:00:00:00:00:01",
+          "pending": {"192.168.0.30": {"driver": "miwifi", "username": "admin", ...}},
+          "stale": {"192.168.0.1": {"driver": "ubee_evw32c", ..., "reason": "..."}}
         }
 
-    Keyed by host; ``default`` picks the router when ``--host`` is omitted. The directory
-    is created 0700 and the file 0600, and router-cli REFUSES to read a file that is group-
-    or world-readable rather than quietly using a password other users can read. It is
-    written by ``router login`` (password from a getpass prompt) and may be written by hand.
+    A router is identified by its MAC (the LAN/bridge MAC, lowercase colon form: what ARP
+    shows for its address), with every other MAC it reports in ``macs`` (radios, other
+    interfaces); a login belongs to that identity, NOT to an address. The file holds no IP: where
+    the router is now is found again by its MAC (``router_cli.addresses``). ``default`` is a
+    MAC or a name; unset, it is the only stored router, else the gateway's.
+
+    The directory is created 0700 and the file 0600, and router-cli REFUSES to read a file
+    that is group- or world-readable rather than quietly using a password other users can
+    read. It is written by ``router login`` (password from a getpass prompt) and may be
+    written by hand.
+
+    ``pending`` and ``stale`` hold what a version-1 file (keyed by IP) could not be bound to a
+    MAC: an address that did not answer (retried at the next use) and an address whose device
+    is no longer the one the entry was saved for. A stale password is never sent to anything
+    (see :mod:`router_cli.credentials_legacy`).
 
 THE OS KEYRING (optional)
     ``router login --store keyring`` puts the password in the Secret Service
@@ -31,6 +47,7 @@ WHAT NEVER HAPPENS
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -38,24 +55,31 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from ._errors import UsageError
+from ._errors import RouterCliError, UsageError
 from .config import config_dir
+from .models import is_mac, normalize_mac
 
 SERVICE = "router-cli"
 FILENAME = "credentials.json"
+VERSION = 2
 
 
 def host_key(host: str) -> str:
-    """'http://192.168.0.1/' -> '192.168.0.1' (the file's key for a router)."""
+    """'http://192.168.0.1/' -> '192.168.0.1'."""
     return host.strip().split("://", 1)[-1].rstrip("/")
 
 
-def key_for(driver: str, host: str, user: str) -> str:
-    return f"{driver}:{host_key(host)}:{user}"
+def key_for(driver: str, ident: str, user: str) -> str:
+    """The keyring item of a login: ``ident`` is the router's MAC (an old address for a
+    pending / stale entry)."""
+    return f"{driver}:{host_key(ident)}:{user}"
 
 
 # ── the file ─────────────────────────────────────────────────────────────────
@@ -65,10 +89,23 @@ def path() -> Path:
 
 @dataclass
 class Entry:
-    host: str
+    """One stored login. ``mac`` is the router's identity (empty for a pending entry);
+    ``state`` is ``ok``, ``pending`` (not bound to a MAC yet) or ``stale`` (saved for a device
+    that is not the one at that address any more: ``reason`` says what answers there)."""
+
+    mac: str
+    name: str = ""
+    macs: tuple[str, ...] = ()
     driver: str = ""
     username: str = ""
     password: str = ""
+    state: str = "ok"
+    reason: str = ""
+    host: str = ""  # the address a pending / stale entry was saved under
+    reported: bool = False
+
+    def has_mac(self, mac: str) -> bool:
+        return mac.lower() in {self.mac, *self.macs}
 
 
 def _check_permissions(p: Path) -> None:
@@ -83,10 +120,58 @@ def _check_permissions(p: Path) -> None:
         )
 
 
-def load_file() -> dict[str, Any]:
+_lock_state = threading.local()
+_migration_off = 0
+
+
+@contextlib.contextmanager
+def locked() -> Iterator[None]:
+    """Serialise a read-modify-write of the file across processes (``flock`` on a sidecar
+    file; re-entrant in a thread). Without it, two commands writing at once lose an update:
+    a ``forget`` undone by a concurrent ``heal``, a ``login`` overwritten by another."""
+    depth = getattr(_lock_state, "depth", 0)
+    handle = None
+    if depth == 0 and sys.platform != "win32":
+        import fcntl
+
+        p = path().with_name(FILENAME + ".lock")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(p.parent, stat.S_IRWXU)
+        fd = os.open(p, os.O_RDWR | os.O_CREAT, stat.S_IRUSR | stat.S_IWUSR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        handle = fd
+    _lock_state.depth = depth + 1
+    try:
+        yield
+    finally:
+        _lock_state.depth = depth
+        if handle is not None:
+            os.close(handle)  # closing the descriptor releases the lock
+
+
+@contextlib.contextmanager
+def no_migration() -> Iterator[None]:
+    """Inside this block an old IP-keyed file is NOT migrated (no packet is sent, nothing is
+    written): its entries read as ``pending``. For the background timer, which must not probe
+    the gateway, and for checks that promise to stay local."""
+    global _migration_off
+    _migration_off += 1
+    try:
+        yield
+    finally:
+        _migration_off -= 1
+
+
+def migration_off() -> bool:
+    """Whether :func:`no_migration` is in force (nothing may be probed or rewritten)."""
+    return bool(_migration_off)
+
+
+def read_raw() -> dict[str, Any] | None:
+    """The file as written (any version), or None when there is none."""
     p = path()
     if not p.exists():
-        return {"routers": {}}
+        return None
     _check_permissions(p)
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
@@ -98,9 +183,49 @@ def load_file() -> dict[str, Any]:
         ) from exc
     if not isinstance(raw, dict):
         raise UsageError(what=f"{p} must hold a JSON object", why="", how="run `router login`")
-    routers = raw.get("routers")
-    raw["routers"] = routers if isinstance(routers, dict) else {}
     return raw
+
+
+def empty() -> dict[str, Any]:
+    return {"version": VERSION, "routers": {}, "default": "", "pending": {}, "stale": {}}
+
+
+def is_version_2(raw: dict[str, Any]) -> bool:
+    """A file that says ``"version": 2``, or a hand-written one keyed by MACs only."""
+    if raw.get("version") == VERSION:
+        return True
+    rows = raw.get("routers")
+    return (
+        raw.get("version") is None
+        and isinstance(rows, dict)
+        and bool(rows)
+        and all(is_mac(str(key)) for key in rows)
+    )
+
+
+def load_file() -> dict[str, Any]:
+    """The credentials as a version-2 document. A version-1 file (keyed by IP) is migrated
+    first, once (see :mod:`router_cli.credentials_legacy`)."""
+    raw = read_raw()
+    if raw is None:
+        return empty()
+    if not is_version_2(raw):
+        from . import credentials_legacy  # lazy: it talks to the LAN
+
+        if _migration_off:
+            return credentials_legacy.unmigrated(raw)
+        return credentials_legacy.migrate(raw)
+    out = empty()
+    for section in ("routers", "pending", "stale"):
+        rows = raw.get(section)
+        out[section] = rows if isinstance(rows, dict) else {}
+    # a hand-written key in another spelling is the same router
+    out["routers"] = {
+        (normalize_mac(str(k)) if is_mac(str(k)) else str(k)): v for k, v in out["routers"].items()
+    }
+    default = raw.get("default")
+    out["default"] = default if isinstance(default, str) else ""
+    return out
 
 
 def save_file(data: dict[str, Any]) -> Path:
@@ -108,48 +233,116 @@ def save_file(data: dict[str, Any]) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform != "win32":
         os.chmod(p.parent, stat.S_IRWXU)
-    tmp = p.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
+    fd, name = tempfile.mkstemp(prefix=".credentials-", suffix=".tmp", dir=p.parent)  # 0600
+    tmp = Path(name)
+    document = {**data, "version": VERSION}
+    for section in ("pending", "stale"):
+        if not document.get(section):
+            document.pop(section, None)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         # codeql[py/clear-text-storage-sensitive-data]
         # Justified: this file IS the documented credential store (the OS keyring is often
         # locked on headless machines). It is created 0600 inside a 0700 directory before
         # anything is written, and load_file() refuses to read it if that ever loosens.
-        handle.write(json.dumps(data, indent=2) + "\n")
+        handle.write(json.dumps(document, indent=2) + "\n")
     if sys.platform != "win32":
         os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
     os.replace(tmp, p)
     return p
 
 
-def entry(host: str) -> Entry | None:
-    key = host_key(host)
-    raw = load_file()["routers"].get(key)
+def _entry_of(mac: str, raw: Any, state: str = "ok", host: str = "") -> Entry | None:
     if not isinstance(raw, dict):
         return None
+    macs = tuple(
+        dict.fromkeys(
+            normalize_mac(str(m)) for m in [mac, *(raw.get("macs") or [])] if m and is_mac(str(m))
+        )
+    )
     return Entry(
-        host=key,
+        mac=macs[0] if macs else "",
+        name=str(raw.get("name") or ""),
+        macs=macs,
         driver=str(raw.get("driver") or ""),
         username=str(raw.get("username") or ""),
         password=str(raw.get("password") or ""),
+        state=state,
+        reason=str(raw.get("reason") or ""),
+        host=host,
+        reported=bool(raw.get("reported")),
     )
 
 
-def default_host() -> str:
+def _parked(state: str, rows: dict[str, Any]) -> list[Entry]:
+    """The pending / stale entries of one section, each carrying the address it was saved under."""
+    out: list[Entry] = []
+    for host, raw in rows.items():
+        found = str(raw.get("found_mac") or "") if isinstance(raw, dict) else ""
+        parked = _entry_of(found, raw)
+        if parked:
+            parked.state, parked.host = state, host_key(str(host))
+            out.append(parked)
+    return out
+
+
+def entries(states: tuple[str, ...] = ("ok",)) -> list[Entry]:
+    """The stored logins in the given states, usable ones first (file order)."""
     data = load_file()
-    default = data.get("default")
-    if isinstance(default, str) and default:
-        return default
-    routers = data["routers"]
-    return next(iter(routers)) if len(routers) == 1 else ""
+    out: list[Entry] = []
+    if "ok" in states:
+        usable = (_entry_of(str(m), r) for m, r in data["routers"].items())
+        out += [e for e in usable if e and e.mac]
+    for state in ("pending", "stale"):
+        if state in states:
+            out += _parked(state, data[state])
+    return out
+
+
+def entry(mac: str) -> Entry | None:
+    """The usable login stored for the router with this MAC (any of its MACs, any spelling)."""
+    if not mac or not is_mac(mac):
+        return None
+    wanted = normalize_mac(mac)
+    return next((e for e in entries() if e.has_mac(wanted)), None)
+
+
+def _named(stored: list[Entry], wanted: str) -> Entry | None:
+    """The stored router a ``default`` value (a MAC in any spelling, or a name) names."""
+    if not wanted:
+        return None
+    if is_mac(wanted):
+        return next((e for e in stored if e.has_mac(normalize_mac(wanted))), None)
+    return next((e for e in stored if e.name.casefold() == wanted.casefold()), None)
+
+
+def default_id() -> str:
+    """The MAC of the default router: ``default`` (a MAC or a name) when it names a stored
+    router, else the only stored router, else '' (the caller falls back to the gateway)."""
+    stored = entries()
+    found = _named(stored, (load_file().get("default") or "").strip())
+    if found:
+        return found.mac
+    # the only stored router, unless it is an access point / mesh node: that is never "the
+    # router" the other commands should talk to (the gateway's MAC decides then)
+    only = stored[0] if len(stored) == 1 else None
+    return only.mac if only and not _is_access_point(only.driver) else ""
+
+
+def _is_access_point(driver: str) -> bool:
+    from .drivers import get  # lazy: the drivers package imports the HTTP layer
+
+    try:
+        return bool(get(driver).access_point)
+    except RouterCliError:
+        return False
 
 
 def entry_is_for(found: Entry, driver: str) -> bool:
     """Whether a file entry was saved for ``driver`` (an entry that names none is anyone's).
 
-    The file keeps ONE entry per host, so when the device behind an address changes (a
-    gateway swap) the entry still describes the old device: its user and password must not
-    be tried on the new one, where a few bad logins can lock the admin UI.
+    A MAC identifies the box, but a hand-edited entry or a firmware swap can still leave an
+    entry naming a driver that is not the one that answers: its user and password must not
+    be tried on another family, where a few bad logins can lock the admin UI.
     """
     if not found.driver:
         return True
@@ -161,79 +354,184 @@ def entry_is_for(found: Entry, driver: str) -> bool:
     return canonical(found.driver) == canonical(driver)
 
 
-def password_for(host: str, driver: str, user: str) -> str | None:
-    """The file's password for this host (if it was saved for this driver and the user
-    matches), else the keyring's."""
-    found = entry(host)
+def password_for(mac: str, driver: str, user: str) -> str | None:
+    """The file's password for the router with this MAC (if it was saved for this driver and
+    the user matches), else the keyring's."""
+    found = entry(mac)
+    if found is None:
+        return None
     if (
-        found
-        and found.password
+        found.password
         and entry_is_for(found, driver)
         and (not user or not found.username or found.username == user)
     ):
         return found.password
-    return keyring_get(key_for(driver, host, user))
+    return keyring_get(key_for(driver, found.mac, user))
 
 
 def store(
-    host: str,
+    mac: str,
     driver: str,
     user: str,
     password: str,
+    *,
+    name: str = "",
+    macs: tuple[str, ...] | list[str] = (),
     prefer: str = "file",
     make_default: bool = True,
 ) -> tuple[str, Path]:
-    """Save a router's credentials; return (where the password went, the file path)."""
+    """Save a router's login under its MAC; return (where the password went, the file path).
+
+    ``macs`` are the other MACs it is known by; a record that already holds ``mac`` is the same
+    box and is merged into this entry (its name is kept unless ``name`` is given). A MAC that
+    another stored router owns is dropped from ``macs``. The default changes only when
+    ``make_default`` says so (:func:`default_id` finds one otherwise)."""
     if prefer not in ("file", "keyring"):
         raise UsageError(what=f"unknown store {prefer!r}", why="", how="use file or keyring")
+    primary = normalize_mac(mac)
+    with locked():
+        return _store(primary, driver, user, password, name, macs, prefer, make_default)
+
+
+def _owned_by_others(data: dict[str, Any], mine: str) -> set[str]:
+    """The MACs of every stored router except the one that holds ``mine``."""
+    out: set[str] = set()
+    for key, raw in data["routers"].items():
+        other = _entry_of(str(key), raw)
+        if other and mine not in other.macs:
+            out.update(other.macs)
+    return out
+
+
+def _absorb(data: dict[str, Any], primary: str) -> tuple[list[str], str]:
+    """Remove the record that already holds ``primary`` (a re-login of the same router) and
+    return its MACs and name, to be carried into the new one."""
+    macs: list[str] = []
+    name = ""
+    for key, raw in list(data["routers"].items()):
+        old = _entry_of(str(key), raw)
+        if old and primary in old.macs:
+            macs += old.macs
+            name = name or old.name
+            del data["routers"][key]
+            if data.get("default") == key:
+                data["default"] = primary
+    return macs, name
+
+
+def _put_secret(driver: str, primary: str, user: str, password: str) -> str:
+    """Put the password where the user chose (the record for the file, else the OS keyring);
+    return where it went."""
+    keyring = available_keyring()
+    if keyring is None:
+        raise UsageError(
+            what="no OS keyring is available",
+            why="no Secret Service (secret-tool + D-Bus session), macOS keychain or Windows",
+            how="use the default file store (omit --store)",
+        )
+    try:
+        keyring.set(key_for(driver, primary, user), password)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UsageError(
+            what=f"the {keyring.name} keyring refused the password",
+            why=str(exc),
+            how="it may be locked; omit --store to use the file",
+        ) from exc
+    return keyring.name
+
+
+def _store(
+    primary: str,
+    driver: str,
+    user: str,
+    password: str,
+    name: str,
+    macs: tuple[str, ...] | list[str],
+    prefer: str,
+    make_default: bool,
+) -> tuple[str, Path]:
     data = load_file()
-    key = host_key(host)
-    record: dict[str, str] = {"driver": driver, "username": user}
+    # A MAC another stored router already owns is not ours to claim on a device's say-so (a
+    # router that reports another box's MAC must not take that box's login over); only the
+    # record that holds our PRIMARY MAC is the same router and is merged.
+    taken = _owned_by_others(data, primary)
+    mine = [primary, *(m for m in (normalize_mac(x) for x in macs) if m not in taken)]
+    merged_macs, merged_name = _absorb(data, primary)
+    mine += merged_macs
+    kept_name = name or merged_name
+    record: dict[str, Any] = {
+        "name": kept_name,
+        "macs": list(dict.fromkeys(mine)),
+        "driver": driver,
+        "username": user,
+    }
     where = "file"
     if prefer == "keyring":
-        keyring = available_keyring()
-        if keyring is None:
-            raise UsageError(
-                what="no OS keyring is available",
-                why="no Secret Service (secret-tool + D-Bus session), macOS keychain or Windows",
-                how="use the default file store (omit --store)",
-            )
-        try:
-            keyring.set(key_for(driver, key, user), password)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise UsageError(
-                what=f"the {keyring.name} keyring refused the password",
-                why=str(exc),
-                how="it may be locked; omit --store to use the file",
-            ) from exc
-        where = keyring.name
+        where = _put_secret(driver, primary, user, password)
     else:
         record["password"] = password
-    data["routers"][key] = record
-    if make_default or not data.get("default"):
-        data["default"] = key
+    data["routers"][primary] = record
+    if make_default:
+        data["default"] = primary
     return where, save_file(data)
 
 
-def remove(host: str) -> list[str]:
-    """Forget a router: its file entry and any keyring item. Returns what was removed."""
-    key = host_key(host)
-    removed: list[str] = []
+def remember_macs(mac: str, macs: list[str] | tuple[str, ...]) -> None:
+    """Add MACs a router turned out to have (radios, other interfaces) to its stored entry."""
+    found = entry(mac)
+    if found is None:
+        return
+    extra = [normalize_mac(m) for m in macs if is_mac(m)]
+    if set(extra) <= set(found.macs):
+        return
+    with locked():
+        data = load_file()
+        raw = data["routers"].get(found.mac)
+        if isinstance(raw, dict):
+            taken = _owned_by_others(data, found.mac)
+            raw["macs"] = list(dict.fromkeys([*found.macs, *(m for m in extra if m not in taken)]))
+            save_file(data)
+
+
+def remove(key: str) -> list[str]:
+    """Forget a login: a router (by any of its MACs) or a pending / stale entry (by the old
+    address it was saved under). Removes its file entry and any keyring item; returns what
+    was removed."""
+    with locked():
+        return _remove(key)
+
+
+def _take_out(data: dict[str, Any], key: str) -> tuple[str, str, Any]:
+    """Pop the entry ``key`` names from the document: (section, identity, the record)."""
+    if is_mac(key):
+        stored = entry(key)
+        if stored:
+            return "routers", stored.mac, data["routers"].pop(stored.mac, None)
+        return "", "", None
+    wanted = host_key(key)
+    for section in ("pending", "stale"):
+        for old_host in list(data[section]):
+            if host_key(str(old_host)) == wanted:
+                return section, str(old_host), data[section].pop(old_host)
+    return "", "", None
+
+
+def _remove(key: str) -> list[str]:
     data = load_file()
-    found = data["routers"].pop(key, None)
-    if isinstance(found, dict):
-        removed.append("file")
-        driver, user = str(found.get("driver", "")), str(found.get("username", ""))
-        if data.get("default") == key:
-            data["default"] = next(iter(data["routers"]), "")
-        save_file(data)
-        for store_ in keyring_stores():
-            if store_.available():
-                try:
-                    if store_.delete(key_for(driver, key, user)):
-                        removed.append(store_.name)
-                except (OSError, subprocess.SubprocessError):
-                    continue
+    section, ident, found = _take_out(data, key)
+    if not isinstance(found, dict):
+        return []
+    removed = ["file"]
+    default = str(data.get("default") or "")
+    if section == "routers" and default in (ident, str(found.get("name", ""))):
+        data["default"] = ""
+    save_file(data)
+    driver, user = str(found.get("driver", "")), str(found.get("username", ""))
+    for store_ in keyring_stores():
+        if store_.available():
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                if store_.delete(key_for(driver, ident, user)):
+                    removed.append(store_.name)
     return removed
 
 

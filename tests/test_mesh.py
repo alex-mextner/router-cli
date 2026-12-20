@@ -20,13 +20,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fakelan import FakeLan
 
-from router_cli import cli
+from router_cli import cli, credentials
 from router_cli._errors import NetworkError, RouterError, UsageError
 from router_cli.drivers.miwifi import INIT_INFO, TOPO_GRAPH, mesh_health, parse_topology
 from router_cli.durations import human_duration
 from router_cli.http import HttpRequest, HttpTransport, check_path
 from router_cli.inventory import Inventory, Sighting, from_epoch, to_epoch
+from router_cli.lan import world
 from router_cli.lan.sweep import Neighbor
 from router_cli.mesh.admin import parse_admin, parse_netmode
 from router_cli.mesh.known import known_mesh_nodes
@@ -863,12 +865,26 @@ def test_a_garbled_address_in_the_inventory_is_no_address(inventory: Inventory) 
     assert node.ip is None
 
 
+MAC_OF_HOST = {ROOT_IP: ROOT_MAC, CHILD_IP: CHILD_MAC, THIRD_IP: THIRD_MAC}
+
+
 def stored_logins(sandbox: Path, routers: dict[str, dict[str, str]]) -> None:
-    cfg = sandbox / "cfg"
-    cfg.mkdir(mode=0o700, exist_ok=True)
-    path = cfg / "credentials.json"
-    path.write_text(json.dumps({"routers": routers}))
-    path.chmod(0o600)
+    """Store these logins the way `router login` does: under the MAC of the router answering
+    at each host (the fake LAN's neighbour table knows it), never under the address."""
+    lan = world.WORLD
+    assert isinstance(lan, FakeLan)
+    for host, login in routers.items():
+        mac = MAC_OF_HOST.get(host) or f"02:00:00:00:99:{int(host.rsplit('.', 1)[1]):02x}"
+        lan.add(host, mac)
+        lan.table[host] = (mac, "REACHABLE")
+        credentials.store(
+            mac,
+            login["driver"],
+            login["username"],
+            login.get("password", ""),
+            name=host,
+            make_default=False,
+        )
 
 
 def miwifi_login(host: str) -> dict[str, dict[str, str]]:

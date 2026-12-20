@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from typing import Any
 
 from .. import oui
@@ -15,8 +16,12 @@ SUMMARY = "connected clients: mac, ip, hostname, wifi/lan, band, rssi"
 
 def run(argv: list[str]) -> int:
     p = C.parser(NAME, SUMMARY, C.driver_epilog())
-    C.add_router_args(p)
+    C.add_router_args(p, positional=True, all_=True)
     args = p.parse_args(argv)
+    return C.for_each_router(args, _one) if args.all else _one(args)
+
+
+def _one(args: argparse.Namespace) -> int:
     driver = C.open_driver(args)
     driver.require(Capability.DEVICES)
     devices = driver.devices()

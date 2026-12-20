@@ -216,6 +216,10 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if old.hostname != new.hostname:
+            # a host that sends us to ANOTHER host (a LAN peer probed during login discovery
+            # pointing at the gateway) may not make us GET a logout / reboot / reset page there
+            check_path(new.path)
         if old.scheme == "http" and new.scheme == "https" and old.hostname == new.hostname:
             raise _UpgradeToHttps(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)

@@ -8,8 +8,8 @@ it is still the box the inventory knows (a swapped gateway). Every router check 
 doctor never logs in unless credentials are stored for the driver that recognised the host
 and the session is gone (then it logs in once, which is what every other command would do
 too). A driver configured for another device than the one that answers (--driver,
-ROUTER_CLI_DRIVER, or the entry saved for this host in credentials.json after the gateway
-behind the address changed) is reported with its fix, and is never run against the host.
+ROUTER_CLI_DRIVER, or the login stored for the router with that MAC in credentials.json) is
+reported with its fix, and is never run against the host.
 """
 
 from __future__ import annotations
@@ -23,11 +23,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from .. import credentials, drivers, icons, oui
-from .._errors import EXIT_NETWORK, EXIT_OK, EXIT_PERMISSION, EXIT_ROUTER, RouterCliError
+from .._errors import (
+    EXIT_NETWORK,
+    EXIT_OK,
+    EXIT_PERMISSION,
+    EXIT_ROUTER,
+    RouterCliError,
+    UsageError,
+)
 from ..config import default_gateway
-from ..http import HttpTransport
 from ..inventory import GatewayChange, GatewaySighting, Inventory, to_epoch
 from ..lan import sweep
+from ..lan import world as _world
 from . import _common as C
 
 NAME = "doctor"
@@ -47,14 +54,18 @@ are stored for the driver that recognised the host.
 
 findings (a mark per check, `fix:` says what to run):
   ✓ fine   ✗ broken   · worth knowing (an unset thing, a swapped gateway)
-  driver   the driver saved for the host (credentials.json), --driver or ROUTER_CLI_DRIVER
+  driver   the driver stored for the router (credentials.json), --driver or ROUTER_CLI_DRIVER
            against the one whose GET-only probe recognises it. When they differ it is the
-           stale one that is wrong (typically after the gateway behind an address changed):
-           it is not run against the host, and the fix names the `router login` to run.
+           stale one that is wrong: it is not run against the host, and the fix names the
+           `router login` to run.
   gateway  the default gateway's MAC (ARP table) against the inventory's history of
            gateways: a new MAC / vendor means the router was replaced (`router discover`
            records it, `router inventory update` polls the new box; the row stays a note
            until both have happened). Only for the host that is the default gateway.
+
+which router: like every command, the positional ROUTER / --router (IP, MAC, name, driver,
+model), --host (a raw address), else the stored default, else the gateway; --all runs the
+whole report for every stored router.
 
 exit codes: 0 all fine, 7 not reachable or no driver recognises the host, 8 no usable admin
 session, 10 the configured driver is not the one that answers
@@ -67,13 +78,29 @@ Check = Callable[..., None]  # check(section, name, ok, detail, fix="")
 
 def run(argv: list[str]) -> int:
     p = C.parser(NAME, SUMMARY, epilog=EPILOG)
-    p.add_argument("--host", help="router address (default: saved default, then the gateway)")
-    p.add_argument("--driver", help="driver to check (default: saved for the host, then detect)")
-    p.add_argument("--user", help="admin user (default: saved, then the driver's default)")
-    p.add_argument("--timeout", type=float, default=8.0, help="HTTP timeout in seconds")
+    C.add_router_args(p, positional=True, all_=True)
     p.add_argument("--no-router", action="store_true", help="only the local checks")
-    p.add_argument("--json", action="store_true", help="machine-readable report")
     args = p.parse_args(argv)
+    if args.all and args.no_router:
+        raise UsageError(
+            what="--all with --no-router",
+            why="--all runs the report once per stored router, and listing them may probe an "
+            "old credentials file; --no-router promises to send nothing",
+            how="drop one of them",
+        )
+    if args.all:
+        return C.for_each_router(args, _run_one)
+    return _run_one(args)
+
+
+def _run_one(args: argparse.Namespace) -> int:
+    if args.no_router:  # "only the local checks" sends nothing, not even to migrate a file
+        with credentials.no_migration():
+            return _checks(args)
+    return _checks(args)
+
+
+def _checks(args: argparse.Namespace) -> int:
     checks: list[dict[str, Any]] = []
 
     def check(section: str, name: str, ok: bool | None, detail: str, fix: str = "") -> None:
@@ -91,13 +118,23 @@ def _local_checks(check: Check) -> None:
     try:
         data = credentials.load_file()
         routers = sorted(data["routers"])
+        parked = [*data["pending"], *data["stale"]]
         check(
             "local",
             "credentials",
             bool(routers) or None,
-            f"{credentials.path()}: {len(routers)} router(s), default {data.get('default') or '-'}",
+            f"{credentials.path()}: {len(routers)} router(s), default {data.get('default') or '-'}"
+            + (f"; {len(data['pending'])} pending, {len(data['stale'])} stale" if parked else ""),
             "" if routers else "run `router login` (needed when no admin session is open)",
         )
+        for host in data["stale"]:
+            check(
+                "local",
+                f"stale login {host}",
+                None,
+                str(data["stale"][host].get("reason") or "saved for another device"),
+                f"`router forget {host}` removes it",
+            )
     except RouterCliError as exc:
         check("local", "credentials", False, exc.what, exc.how)
     keyring = credentials.available_keyring()
@@ -255,7 +292,7 @@ def _probe_host(args: argparse.Namespace, check: Check) -> tuple[str, tuple[str,
         return EXIT_NETWORK
     check("router", "address", True, base)
     try:
-        found = drivers.detect(HttpTransport(base, timeout=args.timeout))
+        found = drivers.detect(_world.WORLD.transport(base, args.timeout))
     except RouterCliError as exc:
         check("router", "reachable", False, exc.why or exc.what, exc.how)
         return EXIT_NETWORK
@@ -272,7 +309,7 @@ def _driver_checks(
     state = gateway_state(host)
     gateway = judge_gateway(state, found, time.time()) if state else None
     try:
-        configured = C.configured_driver(args, base)
+        configured = C.configured_driver(args, C.resolve_target(args).entry)
     except RouterCliError as exc:  # a driver name this version does not know
         check("router", "driver", False, exc.what, exc.how)
         return EXIT_NETWORK
@@ -285,17 +322,25 @@ def _driver_checks(
     return verdict.name
 
 
-def _session_checks(args: argparse.Namespace, check: Check, base: str, name: str) -> int:
-    args.driver = name  # decided: open_driver must not probe the host a second time
-    user = C.resolve_user(args, base, name)
-    has_creds = bool(credentials.password_for(base, name, user))
+def _credentials_row(args: argparse.Namespace, check: Check, name: str) -> bool:
+    """The credentials row: is a login stored for the router answering here (by its MAC)?"""
+    entry = C.resolve_target(args).entry
+    user = C.resolve_user(args, entry, name)
+    stored = bool(entry and credentials.password_for(entry.mac, name, user))
+    fix = "" if stored else "run `router login`"
     check(
         "router",
         "credentials",
-        has_creds or None,
-        f"{user}: {'stored' if has_creds else 'none stored'}",
-        "" if has_creds else "run `router login`",
+        stored or None,
+        f"{user}: {'stored' if stored else 'none stored'}",
+        fix,
     )
+    return stored
+
+
+def _session_checks(args: argparse.Namespace, check: Check, base: str, name: str) -> int:
+    args.driver = name  # decided: open_driver must not probe the host a second time
+    has_creds = _credentials_row(args, check, name)
     try:
         driver = C.open_driver(args)
         active = driver.session_active()

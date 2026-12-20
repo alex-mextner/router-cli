@@ -88,6 +88,9 @@ def test_session_token_is_redacted_in_display() -> None:
     assert "0123456789abcdef" in req.body().decode()  # the real request is untouched
 
 
+MAC = "02:00:00:00:00:01"
+
+
 @pytest.fixture
 def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path / "cfg"))
@@ -95,39 +98,57 @@ def config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_store_creates_private_file(config_dir: Path) -> None:
-    where, path = credentials.store("http://192.168.0.1/", "ubee_evw32c", "admin", "pw-1")
+    where, path = credentials.store(MAC.upper(), "ubee_evw32c", "admin", "pw-1", name="gw")
     assert where == "file"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(config_dir.stat().st_mode) == 0o700
     data = credentials.load_file()
     assert data == {
+        "version": 2,
         "routers": {
-            "192.168.0.1": {"driver": "ubee_evw32c", "username": "admin", "password": "pw-1"}
+            MAC: {
+                "name": "gw",
+                "macs": [MAC],
+                "driver": "ubee_evw32c",
+                "username": "admin",
+                "password": "pw-1",
+            }
         },
-        "default": "192.168.0.1",
+        "default": MAC,
+        "pending": {},
+        "stale": {},
     }
-    assert credentials.default_host() == "192.168.0.1"
-    assert credentials.password_for("http://192.168.0.1", "ubee_evw32c", "admin") == "pw-1"
-    assert credentials.password_for("192.168.0.1", "ubee_evw32c", "someone-else") is None
-    assert credentials.remove("192.168.0.1") == ["file"]
+    assert credentials.default_id() == MAC
+    assert credentials.password_for(MAC, "ubee_evw32c", "admin") == "pw-1"
+    assert credentials.password_for("02-00-00-00-00-01", "ubee_evw32c", "admin") == "pw-1"
+    assert credentials.password_for(MAC, "ubee_evw32c", "someone-else") is None
+    assert credentials.remove(MAC) == ["file"]
     assert credentials.load_file()["routers"] == {}
 
 
-def test_hand_written_file_is_read(config_dir: Path) -> None:
+def test_the_file_holds_no_address(config_dir: Path) -> None:
+    credentials.store(MAC, "ubee_evw32c", "admin", "pw-1", macs=["02:00:00:00:00:02"])
+    text = credentials.path().read_text()
+    assert "192.168" not in text and "02:00:00:00:00:02" in text
+    found = credentials.entry("02:00:00:00:00:02")  # any MAC of the router finds it
+    assert found is not None and found.mac == MAC
+
+
+def test_hand_written_v2_file_is_read(config_dir: Path) -> None:
     config_dir.mkdir(mode=0o700)
     path = config_dir / "credentials.json"
     path.write_text(
-        '{"routers": {"192.168.0.1": '
+        '{"version": 2, "routers": {"02:00:00:00:00:01": '
         '{"driver": "ubee_evw32c", "username": "admin", "password": "x"}},'
-        ' "default": "192.168.0.1"}'
+        ' "default": "02:00:00:00:00:01"}'
     )
     os.chmod(path, 0o600)
-    entry = credentials.entry("192.168.0.1")
+    entry = credentials.entry(MAC)
     assert entry is not None and entry.driver == "ubee_evw32c" and entry.password == "x"
 
 
 def test_group_readable_file_is_refused(config_dir: Path) -> None:
-    credentials.store("192.168.0.1", "ubee_evw32c", "admin", "pw")
+    credentials.store(MAC, "ubee_evw32c", "admin", "pw")
     # codeql[py/overly-permissive-file]
     # Justified: the test deliberately loosens a throwaway temp file to prove the tool
     # refuses a group/world-readable credentials file.
@@ -137,10 +158,10 @@ def test_group_readable_file_is_refused(config_dir: Path) -> None:
 
 
 def test_file_password_beats_keyring(config_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    credentials.store("192.168.0.1", "ubee_evw32c", "admin", "from-file")
+    credentials.store(MAC, "ubee_evw32c", "admin", "from-file")
     monkeypatch.setattr(credentials, "keyring_get", lambda key: "from-keyring")
-    assert credentials.password_for("192.168.0.1", "ubee_evw32c", "admin") == "from-file"
+    assert credentials.password_for(MAC, "ubee_evw32c", "admin") == "from-file"
     data = credentials.load_file()
-    del data["routers"]["192.168.0.1"]["password"]
+    del data["routers"][MAC]["password"]
     credentials.save_file(data)
-    assert credentials.password_for("192.168.0.1", "ubee_evw32c", "admin") == "from-keyring"
+    assert credentials.password_for(MAC, "ubee_evw32c", "admin") == "from-keyring"

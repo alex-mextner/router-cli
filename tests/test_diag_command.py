@@ -14,7 +14,7 @@ import pytest
 from diag_helpers import FOREIGN_IP, GATEWAY, IFACE, at, night_lines, nm_line
 from diag_host import FakeProbes, make_host
 
-from router_cli import credentials
+from router_cli import credentials, routers
 from router_cli._errors import EXIT_FINDINGS, NotLoggedInError, UsageError
 from router_cli.commands import diagnose
 from router_cli.diagnostics.devices import DeviceReport
@@ -349,9 +349,9 @@ class FakeOnt:
 
 
 def store_credentials(monkeypatch: pytest.MonkeyPatch, *, password: str | None = "s3cret") -> None:
-    entry = credentials.Entry(GATEWAY, "fake_ont", "root", "")
-    monkeypatch.setattr(credentials, "entry", lambda host: entry)
-    monkeypatch.setattr(credentials, "password_for", lambda host, driver, user: password)
+    entry = credentials.Entry("02:00:00:00:00:01", driver="fake_ont", username="root")
+    monkeypatch.setattr(routers, "entry_for_host", lambda host: entry)
+    monkeypatch.setattr(credentials, "password_for", lambda mac, driver, user: password)
     monkeypatch.setattr(diagnose.drivers, "get", lambda name: FakeOnt)
     FakeOnt.events = []
     FakeOnt.refuse = False
@@ -398,7 +398,7 @@ def test_without_a_stored_password_nothing_is_asked_and_nothing_is_reported(
     status = diagnose._read_devices(make_host_facts(), contributed, login=True)
     assert status.status == "skipped" and "router login" in status.detail
     assert FakeOnt.events == [] and contributed.devices == []
-    monkeypatch.setattr(credentials, "entry", lambda host: None)
+    monkeypatch.setattr(routers, "entry_for_host", lambda host: None)
     assert diagnose._read_devices(make_host_facts(), Contributed(), login=True).status == "skipped"
 
 
@@ -411,7 +411,7 @@ def test_no_login_and_no_active_never_open_a_session(
     def forbidden(host: str) -> None:
         raise AssertionError("the credential store must not be read")
 
-    monkeypatch.setattr(credentials, "entry", forbidden)
+    monkeypatch.setattr(routers, "entry_for_host", forbidden)
     facts = make_host_facts()
     facts.active = active
     status = diagnose._read_devices(facts, Contributed(), login=login)
@@ -450,7 +450,7 @@ def test_a_stored_credential_is_never_tried_on_a_box_the_driver_does_not_recogni
     assert status.status == "degraded"
     # the verdict and the fix `router doctor` gives, not a bare "not what answers"
     assert (
-        "fake_ont is saved for this host in credentials.json, but 192.0.2.1 is a Fakewei HG-NEW "
+        "fake_ont is stored for this router in credentials.json, but 192.0.2.1 is a Fakewei HG-NEW "
         "(driver huawei_hg8xxx)"
     ) in status.detail
     assert "router login --driver huawei_hg8xxx --host 192.0.2.1 --user root" in status.detail

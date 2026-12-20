@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from router_cli import fingerprint, ha_registry, icons
+from router_cli import credentials, fingerprint, ha_registry, icons
 from router_cli import scan as scanmod
 from router_cli._errors import NotLoggedInError
 from router_cli.commands import discover
@@ -304,8 +304,8 @@ def test_discover_asks_every_mesh_node(monkeypatch: pytest.MonkeyPatch) -> None:
         fakes[base] = MeshFake(node, base)
         return fakes[base]
 
-    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: ["10.9.8.3"])
-    monkeypatch.setattr(discover.credentials, "entry", lambda base: None)
+    stored = credentials.Entry("02:00:00:00:00:a1", driver="miwifi", username="admin")
+    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.3", stored)])
     monkeypatch.setattr(discover.credentials, "password_for", lambda *a: "secret")
     monkeypatch.setattr(discover, "HttpTransport", transport)
     status, clients, _nodes = discover._collect_miwifi("eth0", [ROOT_NODE, SAT_NODE])

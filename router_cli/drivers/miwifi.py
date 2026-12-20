@@ -547,7 +547,7 @@ class MiWiFi(BaseDriver):
             return None
 
     # ── reads ────────────────────────────────────────────────────────────────
-    def info(self) -> RouterInfo:
+    def _router_info(self, lan_mac: str | None) -> RouterInfo:
         data = self.init_info()
         return RouterInfo(
             driver=self.name,
@@ -556,7 +556,16 @@ class MiWiFi(BaseDriver):
             vendor="Xiaomi",
             firmware=str(data.get("romversion") or ""),
             hardware=str(data.get("hardware") or ""),
+            macs=[lan_mac] if lan_mac else [],
         )
+
+    def info(self) -> RouterInfo:
+        """The public answer (model, ROM) and, when the admin session works, the node's LAN
+        MAC (``misystem/status``): the identity ``router login`` stores the login under."""
+        lan_mac = None
+        with contextlib.suppress(RouterCliError):
+            lan_mac = self_mac_of(self.api("misystem/status"))
+        return self._router_info(lan_mac)
 
     def uptime_s(self) -> int | None:
         return uptime_of(self.api("misystem/status"))
@@ -566,7 +575,7 @@ class MiWiFi(BaseDriver):
         raw = self.api("misystem/status")
         uptime = uptime_of(raw)
         return Status(
-            router=self.info(),
+            router=self._router_info(self_mac_of(raw)),
             uptime_s=uptime,
             uptime_text=format_uptime(uptime) if uptime is not None else None,
             extra={"lan_mac": self_mac_of(raw)},
@@ -669,18 +678,19 @@ def _init_info_url(host: str) -> str:
 
 
 def _stored_credentials(host: str) -> tuple[str, str] | None:
-    """The password stored for exactly this host as a Xiaomi login. A mesh shares one admin
-    password, but a password stored for another node is never tried here."""
-    from .. import credentials
+    """The password stored for the router answering at exactly this host (its MAC) as a Xiaomi
+    login. A mesh shares one admin password, but a password stored for another node is never
+    tried here."""
+    from .. import credentials, routers
 
     try:
-        entry = credentials.entry(host)
+        entry = routers.entry_for_host(host)
     except RouterCliError:
         return None
     if entry is None or (entry.driver and entry.driver != "miwifi"):
         return None
     user = entry.username or "admin"
-    secret = credentials.password_for(host, "miwifi", user)
+    secret = credentials.password_for(entry.mac, "miwifi", user)
     return (user, secret) if secret else None
 
 
