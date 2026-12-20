@@ -73,18 +73,32 @@ def _at(values: list[Scalar], index: int, default: int = 0) -> int:
     return as_int(values[index], default) if index < len(values) else default
 
 
-def rows_of(values: list[Scalar] | None, count: int, stride: int) -> list[list[Scalar]]:
+def rows_of(
+    values: list[Scalar] | None, count: int, stride: int, *, whole: bool = False
+) -> list[list[Scalar]]:
     """``count`` rows of ``stride`` values. The count is the router's claim: the complete rows
-    that are present are what is read; announced rows without any list are an error."""
+    that are present are what is read (with ``whole``, fewer than announced is an error: a
+    table a poll treats as the full list must not be a cut-off one); announced rows without any
+    list are an error."""
     if values is None and count > 0:
         raise RouterError(
             what="a TP-Link page claims rows but has no list of them",
             why=f"{count} rows announced, the array is missing",
             how="not the page layout router-cli knows; report the model",
         )
+    values = values or []
+    complete = len(values) // stride if stride >= 1 else 0
+    if not whole:
+        complete = min(count, complete)  # the router's claim bounds what is read
+    if whole and complete < count:
+        raise RouterError(
+            what="a TP-Link table has fewer rows than its page announces",
+            why=f"{count} announced, {complete} complete rows present",
+            how="the page is cut short or not the layout router-cli knows; refused so that "
+            "clients missing from it are not taken for gone",
+        )
     if not values or stride < 1:
         return []
-    complete = min(count, len(values) // stride)
     return [values[k * stride : (k + 1) * stride] for k in range(complete)]
 
 
@@ -93,7 +107,7 @@ class StatusPage:
     firmware: str = ""
     hardware: str = ""
     model: str = ""
-    macs: list[str] = field(default_factory=list)  # every MAC-looking text, page order
+    macs: list[str] = field(default_factory=list)  # LAN, radio, WAN: documented positions only
     lan: list[Scalar] = field(default_factory=list)
     wan: list[Scalar] = field(default_factory=list)
 
@@ -102,25 +116,39 @@ def _strings(values: list[Scalar] | None) -> list[str]:
     return [v for v in values or [] if isinstance(v, str)]
 
 
+def _mac_at(values: list[Scalar], index: int) -> list[str]:
+    value = values[index] if index < len(values) else None
+    return [value] if isinstance(value, str) else []
+
+
 def parse_status_page(page: str) -> StatusPage:
     texts = _strings(js_array(page, "statusPara"))
     hardware = next((v.strip() for v in texts if re.search(r"\sv\d", v)), "")
+    lan = js_array(page, "lanPara") or []
+    wlan = js_array(page, "wlanPara") or []
+    wan = js_array(page, "wanPara") or []
+    # The MAC sits at one position of each array (the SSID and every other text of wlanPara
+    # is the router owner's to choose, a MAC-shaped one included): never scan for one.
     return StatusPage(
         firmware=next((v.strip() for v in texts if "Build" in v), ""),
         hardware=hardware,
         model=hardware.split(" v")[0].strip(),
-        macs=[
-            m for name in ("lanPara", "wlanPara", "wanPara") for m in _strings(js_array(page, name))
-        ],
-        lan=js_array(page, "lanPara") or [],
-        wan=js_array(page, "wanPara") or [],
+        macs=_mac_at(lan, 0) + _mac_at(wlan, 4) + _mac_at(wan, 1),
+        lan=lan,
+        wan=wan,
     )
 
 
 def parse_dhcp_page(page: str) -> list[dict[str, Scalar]]:
     """The DHCP client table: name, MAC, address, remaining lease (``Permanent`` or HH:MM:SS)."""
     para = js_array(page, "DHCPDynPara") or []
-    rows = rows_of(js_array(page, "DHCPDynList"), _at(para, 0), _at(para, 1, 4) or 4)
+    if (_at(para, 1) or 4) != 4:  # name, MAC, address, lease: any other width is another layout
+        raise RouterError(
+            what="a TP-Link DHCP table has rows of an unexpected width",
+            why=f"{_at(para, 1)} values per row, not 4",
+            how="not the page layout router-cli knows; report the model",
+        )
+    rows = rows_of(js_array(page, "DHCPDynList"), _at(para, 0), 4, whole=True)
     return [
         {"name": r[0], "macaddr": r[1], "ipaddr": r[2], "leasetime": r[3]}
         for r in rows

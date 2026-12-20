@@ -31,9 +31,12 @@ SESSION: the modern UI keeps ``sysauth`` in a cookie (``HttpTransport.cookies``)
     in the URL; the legacy one keeps its ``Authorization`` cookie in the same jar (scoped to the
     router's host, so a redirect cannot carry it away) and a path token in the URL.
     ``end_session`` logs out a session this driver opened. A login is sent once (never
-    retried). A read the router refuses (HTTP 403/401) renews the session once per command, and
-    only when that session had already answered something; any other refusal is a page this
-    account cannot read, and an optional page's refusal is swallowed.
+    retried) and counts only once the session reads (modern: ``sysauth`` cookie plus the status
+    page; legacy: ``StatusRpm.htm``); a session that does not is logged out again. A read the
+    router refuses (HTTP 403/401) renews the session once per command, only when that session
+    had already answered something, and only after a GET-only look shows the same web UI is
+    still at the address; any other refusal is a page this account cannot read, and an optional
+    page's refusal or timeout is swallowed.
 
 WRITES are plans of two ``Deferred`` steps (send, then check the answer's ``success`` and read
     the table back), so the session token is never in a plan's output, the body is signed when it
@@ -62,7 +65,9 @@ from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 from .._errors import (
+    EXIT_PERMISSION,
     MissingTargetError,
+    NetworkError,
     NotLoggedInError,
     RouterCliError,
     RouterError,
@@ -99,6 +104,8 @@ from .tp_link_legacy import (
 )
 
 LUCI = "/cgi-bin/luci/;stok="
+STATUS_FORM = "admin/status?form=all"
+LEGACY_STATUS = "StatusRpm.htm"
 # The array each legacy page always defines (empty or not): without it the page is not the
 # page, whatever its status line says.
 LEGACY_ANCHORS = {
@@ -124,6 +131,16 @@ _LEGACY_TOKEN_RE = re.compile(
     r"""location(?:\.href)?\s*=\s*["'][^"']*?/(?:([A-Za-z]{16})/)?userRpm/Index\.htm["']"""
 )
 _STOK_RE = re.compile(r"[0-9A-Za-z]{1,128}")
+# An error code that says the login is locked, with or without a countdown beside it.
+_LOCK_CODE = re.compile(r"lock|exceed|too many|max(imum)? attempts", re.I)
+# What `login?form=auth` answers when the firmware has no such form (the RSA-only flavour); any
+# other refusal is an unknown state and stops the login before a password is sent.
+_NO_SUCH_FORM = frozenset({"no such form", "form not found", "not found"})
+# Both RSA keys of the handshake are at least this long (the signature's 53-byte pieces need
+# 64-byte blocks): a shorter one is not a key the web UI would have sent.
+MIN_RSA_BYTES = 64
+MAX_RSA_BITS = 4096  # a key beyond this (or an exponent beyond 32 bits) is not the router's:
+MAX_RSA_EXPONENT_BITS = 32  # `pow()` on it would burn the CPU while the timeout cannot help
 CANARY_PATH = "/router-cli-probe-nonexistent.htm"
 # What the probe says when the page names no model; the vendor is printed beside it.
 GENERIC_MODEL = "router"
@@ -152,6 +169,35 @@ def _shown(text: Any, limit: int = 100) -> str:
     """Router-supplied text for an error line: printable only, short, without a session."""
     clean = "".join(c if c.isprintable() else " " for c in str(text))
     return _redact(clean.strip())[:limit]
+
+
+def _escaped(text: str) -> str:
+    """``text`` with every control or unprintable character written out (``\\x1b``): what a
+    router (or a device naming itself by DHCP) supplies is never trusted to reach a terminal."""
+
+    def one(char: str) -> str:
+        if char.isprintable():
+            return char
+        code = ord(char)
+        if code < 0x100:
+            return f"\\x{code:02x}"
+        return f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}"
+
+    return "".join(one(c) for c in text)
+
+
+def _text(value: Any) -> str:
+    return _escaped(str(value or "").strip())
+
+
+def _whole_seconds(value: Any) -> int | None:
+    """A router's counter as a number of seconds, or None when it is anything else."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    text = str(value).strip()
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 9 else None
 
 
 def _named(model: str) -> str:
@@ -284,7 +330,7 @@ def _tp_mac(mac: str) -> str:
 
 def _name_or_none(value: Any) -> str | None:
     text = str(value or "").strip()
-    return None if text.lower() in ("", "none", "unknown") else text
+    return None if text.lower() in ("", "none", "unknown") else _escaped(text)
 
 
 def _list_of(data: Any, *keys: str) -> list[dict[str, Any]]:
@@ -299,11 +345,11 @@ def _list_of(data: Any, *keys: str) -> list[dict[str, Any]]:
         else:
             raise RouterError(
                 what="a TP-Link table answer has no list in it",
-                why=f"keys: {', '.join(sorted(data)) or 'none'}",
+                why=f"keys: {_shown(', '.join(sorted(map(str, data)))) or 'none'}",
                 how="this firmware shapes the table differently; report the model",
             )
     if not isinstance(data, list):
-        raise RouterError(what="a TP-Link table answer is not a list", why=str(data)[:80], how="")
+        raise RouterError(what="a TP-Link table answer is not a list", why=_shown(data, 80), how="")
     if not all(isinstance(row, dict) for row in data):
         raise RouterError(
             what="a TP-Link table has an entry that is not a row",
@@ -313,11 +359,19 @@ def _list_of(data: Any, *keys: str) -> list[dict[str, Any]]:
     return list(data)
 
 
+class LoginLockedError(RouterCliError):
+    """The router locked its login. Not a ``NotLoggedInError``: ``router login`` asks for another
+    password after that one, and every further attempt only extends the lock."""
+
+    exit_code = EXIT_PERMISSION
+
+
 class _Refused(RouterError):
     """The router understood the request and answered ``success: false``; ``details`` is the
     answer's own block (lockout counters and the like)."""
 
     details: dict[str, Any]
+    code: str
 
 
 class _PageRefused(RouterError):
@@ -486,15 +540,25 @@ class TpLink(BaseDriver):
 
     @staticmethod
     def _key_pair(value: Any, what: str) -> tuple[int, int]:
+        """(modulus, exponent) of a ``[n, e]`` pair of hex strings that is a usable RSA key:
+        a short or even modulus would fail later, inside the encryption, with a traceback."""
         try:
-            n, e = value
-            return int(str(n), 16), int(str(e), 16)
+            n, e = (int(str(part), 16) for part in value)
+            if (
+                not (n.bit_length() + 7) // 8 >= MIN_RSA_BYTES
+                or n.bit_length() > MAX_RSA_BITS
+                or n % 2 == 0
+                or not 3 <= e < n
+                or e.bit_length() > MAX_RSA_EXPONENT_BITS
+            ):
+                raise ValueError("not a usable RSA key")
         except (TypeError, ValueError) as exc:
             raise RouterError(
                 what=f"the router's {what} is not an RSA key",
-                why=str(value)[:80],
+                why=_shown(value, 80),
                 how="this is not the firmware flow router-cli knows; report the model",
             ) from exc
+        return n, e
 
     def _keys(self) -> _Keys:
         data = self._plain("keys")
@@ -504,20 +568,33 @@ class TpLink(BaseDriver):
         try:
             auth = self._plain("auth")
         except _Refused as exc:
-            if exc.details or re.search(r"lock|exceed|attempt|too many", exc.why, re.I):
-                raise  # counters, or a lock: not "no such form", and not a reason to try again
+            if exc.details or exc.code not in _NO_SUCH_FORM:
+                raise  # a lock, a busy router, anything unknown: not "no such form"
             return keys  # the router says it has no such form: the RSA-only flavour
         except RouterError as exc:
             if _http_status(exc) != 404:
                 raise  # a broken answer is not "RSA-only": no password goes out in a guess
             return keys
-        auth = auth if isinstance(auth, dict) else {}
-        if not auth.get("key") and "seq" not in auth:
+        return self._with_signing_key(keys, auth)
+
+    def _with_signing_key(self, keys: _Keys, auth: Any) -> _Keys:
+        """``keys`` extended by the signing key of ``form=auth``'s answer (or as it was, when
+        the answer says the firmware has none)."""
+        # LuCI writes an empty table as `[]`: that is "no key", anything else that is no object
+        # is not an answer to build a password-bearing request on
+        if auth is not None and not isinstance(auth, dict) and auth != []:
+            raise RouterError(  # not "no signing key": a password must not follow a guess
+                what="the router's signing key answer is malformed",
+                why=_shown(auth),
+                how="not the firmware flow router-cli knows; report the model",
+            )
+        auth = auth or {}
+        if "key" not in auth and "seq" not in auth:
             return keys  # answered, and offers no signing key
         if not auth.get("key") or "seq" not in auth:
             raise RouterError(
                 what="the router's signing key answer is incomplete",
-                why=f"keys present: {', '.join(sorted(auth)) or 'none'}",
+                why=f"keys present: {_shown(', '.join(sorted(map(str, auth)))) or 'none'}",
                 how="not the firmware flow router-cli knows; report the model",
             )
         keys.sign_n, keys.sign_e = self._key_pair(auth["key"], "signing key")
@@ -526,7 +603,7 @@ class TpLink(BaseDriver):
         except (TypeError, ValueError, OverflowError) as exc:
             raise RouterError(
                 what="the router's request counter is not a number",
-                why=str(auth["seq"])[:40],
+                why=_shown(auth["seq"], 40),
                 how="report the model",
             ) from exc
         keys.encrypted = True
@@ -562,6 +639,27 @@ class TpLink(BaseDriver):
             raise self._not_understood("the login answer carries no usable session token", "")
         session.stok = stok
         self._luci = session
+        self._verify_luci_session()
+
+    def _verify_luci_session(self) -> None:
+        """A login counts once the session it opened works: the ``sysauth`` cookie arrived and
+        the status page reads (and is a status page). Otherwise the session is closed again and
+        nothing is reported as logged in, so ``router login`` stores no password for it."""
+        jar = self._jar()
+        problem = ""
+        if jar is not None and not any(c.name.startswith("sysauth") and c.value for c in jar):
+            problem = "the router sent no sysauth cookie with the session token"
+        else:
+            try:
+                self._status_data()
+            except NetworkError:
+                self._logout()  # a router that does not answer is not a login that was refused
+                raise
+            except RouterCliError as exc:
+                problem = f"{exc.what}: {exc.why}" if exc.why else exc.what
+        if problem:
+            self._logout()
+            raise self._not_understood("the session the login opened does not work", problem)
 
     def _login_request(
         self, keys: _Keys, user: str, password: str, enc_password: str
@@ -594,15 +692,18 @@ class TpLink(BaseDriver):
     @staticmethod
     def _rejected(
         refusal: _Refused | None = None, what: str = "", why: str = ""
-    ) -> NotLoggedInError:
+    ) -> NotLoggedInError | LoginLockedError:
         """A login the router refused: a locked one says for how long, a rejected password
         what the router counted. Nothing is retried."""
         details = refusal.details if refusal is not None else {}
         remain = details.get("remainTime")
-        if remain not in (None, "", 0, "0"):
-            return NotLoggedInError(
+        counted = remain not in (None, "", 0, "0")
+        if counted or (refusal is not None and _LOCK_CODE.search(refusal.code)):
+            seconds = _whole_seconds(remain) if counted else None
+            left = f"{seconds} s of the lock are left" if seconds is not None else "no time given"
+            return LoginLockedError(
                 what="the TP-Link router has locked its login",
-                why=f"too many bad attempts; {remain} s of the lock are left",
+                why=f"too many bad attempts; {left}",
                 how="wait for the lock to end, then `router login`; do not retry meanwhile",
             )
         return NotLoggedInError(
@@ -707,6 +808,18 @@ class TpLink(BaseDriver):
                 ) from exc
             raise
 
+    def _session_gone(self, probe: Callable[[], object]) -> bool:
+        """Whether the session itself is gone, asked by reading the one page every session can
+        read (the one its login used): a refused page next to a working one is a page this
+        account may not read, and logging in again over it would only sign out a browser admin.
+        An error of the probe itself (a timeout, an HTTP 5xx) is raised: the router is not
+        answering, which is neither a yes nor a "this page is forbidden"."""
+        try:
+            probe()
+        except _SessionGone:
+            return True
+        return False
+
     def _may_renew(self, reads_ok: int) -> bool:
         """Whether a refused read means "the session expired" (log in once more) rather than
         "this page is not for us": only a session that already answered, and only once per
@@ -715,6 +828,36 @@ class TpLink(BaseDriver):
 
     def _renew(self) -> None:
         self._renewals_left -= 1
+        # The router refused this session: forget it HERE first, so that neither the look at the
+        # address below nor the logout at the end of the command carries its cookie to whatever
+        # answers now.
+        self._luci = self._legacy = None
+        self._opened = False
+        self._drop_cookies()
+        known = self._detected()
+        now = identify(self.transport)  # GET-only, no cookie: who answers at this address now?
+        if now is None:
+            root = _get(self.transport, "/")
+            if isinstance(root, int) and root >= 500:  # restarting, not replaced
+                raise RouterError(
+                    what=f"the TP-Link router's web server answered HTTP {root}",
+                    why="the session was refused and the router is not serving its pages",
+                    how="no new login was sent; try again in a moment",
+                )
+        if now is None or (now.generation, now.model) != (known.generation, known.model):
+            raise NotLoggedInError(  # not a RouterError: `explain_failure` would replace it
+                what="the device at this address no longer answers as the TP-Link router that "
+                "was logged in",
+                why="the session was refused and the address now shows another web UI",
+                how="no new login was sent; check the address (`router detect`), then "
+                f"`router login --driver {self.name} --host {self.bare_host}`"
+                + (
+                    "; the refused request did carry the legacy session cookie (a hash of the "
+                    "admin password): if that address is not your router, change the password"
+                    if known.generation == "legacy"
+                    else ""
+                ),
+            )
         creds = self.credentials() if self.credentials else None
         if creds is None:
             raise NotLoggedInError(
@@ -741,11 +884,17 @@ class TpLink(BaseDriver):
         if key in self._memo:
             return self._memo[key]
         self._ensure_session()
+        if key in self._memo:  # the login's own check of the session read this very page
+            return self._memo[key]
         assert self._luci is not None
         try:
             value = self._call(form, operation)
         except _SessionGone as gone:
-            if optional or not self._may_renew(self._luci.reads_ok):
+            if (
+                optional
+                or not self._may_renew(self._luci.reads_ok)
+                or (form != STATUS_FORM and not self._session_gone(self._status_probe))
+            ):
                 raise self._refused(form, gone) from gone
             self._renew()
             assert self._luci is not None
@@ -757,11 +906,18 @@ class TpLink(BaseDriver):
         self._memo[key] = value
         return value
 
+    def _status_probe(self) -> None:
+        self._call(STATUS_FORM, "read")
+
+    def _legacy_status_probe(self) -> None:
+        self._legacy_fetch(LEGACY_STATUS)
+
     def _try(self, form: str, operation: str = "read") -> Any:
-        """An optional read: None when this firmware does not have the page."""
+        """An optional read: None when this firmware does not have the page (or the page did not
+        answer in time: a timeout on an extra must not cost the command its required reads)."""
         try:
             return self._read(form, operation, optional=True)
-        except RouterError:
+        except (RouterError, NetworkError):
             return None
 
     # ── legacy UI ────────────────────────────────────────────────────────────
@@ -771,19 +927,24 @@ class TpLink(BaseDriver):
         jar = self._jar()
         if jar is None:
             internal("the legacy TP-Link flow needs a transport that can hold a session cookie")
+        origin = urlsplit(self.host)
+        # HTTPS only over HTTPS, and bound to the one port it was issued for. The standard
+        # library's jar reads a URL without a port as 80 whatever its scheme, so for a default
+        # port that is the value to bind: it matches the URLs without a port and no other port.
+        port = str(origin.port) if origin.port else "80"
         jar.set_cookie(
             Cookie(
                 version=0,
                 name="Authorization",
                 value=value,
-                port=None,
-                port_specified=False,
-                domain=_cookie_domain(urlsplit(self.host).hostname or ""),
+                port=port,
+                port_specified=True,
+                domain=_cookie_domain(origin.hostname or ""),
                 domain_specified=False,
                 domain_initial_dot=False,
                 path="/",
                 path_specified=True,
-                secure=False,
+                secure=origin.scheme == "https",
                 expires=None,
                 discard=True,
                 comment=None,
@@ -815,13 +976,12 @@ class TpLink(BaseDriver):
         match = _LEGACY_TOKEN_RE.search(re.sub(r"<!--.*?-->", "", text, flags=re.S))
         if match is None:
             self._drop_cookies()
-            raise self._rejected(what="the answer does not open a session", why=text[:80].strip())
+            raise self._rejected(what="the answer does not open a session", why=_shown(text, 80))
         self._legacy = _Legacy(token=match.group(1))
         try:  # a login is only one when the session reads a data page: verify before keeping it
-            self._legacy_page("StatusRpm.htm")
+            self._legacy_page(LEGACY_STATUS)
         except RouterCliError as exc:
-            self._legacy = None
-            self._drop_cookies()
+            self._logout()  # the router did open a session: do not leave it behind
             raise self._rejected(what="the session page is not served", why=exc.why) from exc
 
     def _legacy_path(self, page: str) -> str:
@@ -830,9 +990,11 @@ class TpLink(BaseDriver):
         return f"{prefix}/userRpm/{page}"
 
     def _legacy_get(self, page: str, kind: Kind = "read") -> str:
-        path = self._legacy_path(page)
+        # The Referer names a page of the router, never the path token: it travels with a
+        # redirect to wherever the router sends us.
+        referer = f"{self.host}/userRpm/Index.htm"
         return self._send(
-            HttpRequest("GET", path, kind=kind, headers=(("Referer", self.host + path),))
+            HttpRequest("GET", self._legacy_path(page), kind=kind, headers=(("Referer", referer),))
         )
 
     def _legacy_fetch(self, page: str) -> str:
@@ -861,11 +1023,15 @@ class TpLink(BaseDriver):
         if page in self._memo:
             return str(self._memo[page])
         self._ensure_session()
+        if page in self._memo:  # the login's own check of the session read this very page
+            return str(self._memo[page])
         assert self._legacy is not None
         try:
             text = self._legacy_fetch(page)
         except _SessionGone as gone:
-            if not self._may_renew(self._legacy.reads_ok):
+            if not self._may_renew(self._legacy.reads_ok) or (
+                page != LEGACY_STATUS and not self._session_gone(self._legacy_status_probe)
+            ):
                 raise self._refused(page, gone) from gone
             self._renew()
             assert self._legacy is not None
@@ -885,6 +1051,11 @@ class TpLink(BaseDriver):
         if not self._opened:
             return False
         self._opened = False
+        return self._logout()
+
+    def _logout(self) -> bool:
+        """Close the session this driver holds, best effort (the router times it out anyway),
+        and forget it: also what a login that failed its first read does."""
         sent = False
         try:
             if self._luci is not None:
@@ -915,12 +1086,27 @@ class TpLink(BaseDriver):
         return sent
 
     # ── reads: info / status ─────────────────────────────────────────────────
+    def _status_data(self) -> dict[str, Any]:
+        """The modern status page, which every read of clients and addresses builds on. An empty
+        or malformed answer is an error: read as "no clients" it would mark them all offline."""
+        data = self._read(STATUS_FORM)
+        if not isinstance(data, dict) or not (
+            _mac_or_none(data.get("lan_macaddr"))
+            or _mac_or_none(data.get("wan_macaddr"))
+            or _clean_ip(data.get("lan_ipv4_ipaddr"))
+        ):
+            raise RouterError(
+                what="the TP-Link router's status page is empty or not a status page",
+                why=f"answered {_shown(data) or 'nothing'}",
+                how="not the firmware shape router-cli knows; report the model",
+            )
+        return data
+
     def info(self) -> RouterInfo:
         if self._is_legacy():
             return self._legacy_info()
-        status = self._read("admin/status?form=all")
+        status = self._status_data()
         firmware = self._try("admin/firmware?form=upgrade")
-        status = status if isinstance(status, dict) else {}
         firmware = firmware if isinstance(firmware, dict) else {}
         macs: list[str] = []
         _add_mac(macs, status.get("lan_macaddr"))
@@ -933,25 +1119,25 @@ class TpLink(BaseDriver):
         return RouterInfo(
             driver=self.name,
             host=self.bare_host,
-            model=str(firmware.get("model") or _named(self._detected().model)),
+            model=_text(firmware.get("model")) or _named(self._detected().model),
             vendor=self.vendor,
-            firmware=str(firmware.get("firmware_version") or ""),
-            hardware=str(firmware.get("hardware_version") or ""),
+            firmware=_text(firmware.get("firmware_version")),
+            hardware=_text(firmware.get("hardware_version")),
             macs=macs,
         )
 
     def _legacy_info(self) -> RouterInfo:
-        page = parse_status_page(self._legacy_page("StatusRpm.htm"))
+        page = parse_status_page(self._legacy_page(LEGACY_STATUS))
         macs: list[str] = []
         for text in page.macs:
             _add_mac(macs, text)
         return RouterInfo(
             driver=self.name,
             host=self.bare_host,
-            model=page.model or _named(self._detected().model),
+            model=_escaped(page.model) or _named(self._detected().model),
             vendor=self.vendor,
-            firmware=page.firmware,
-            hardware=page.hardware,
+            firmware=_escaped(page.firmware),
+            hardware=_escaped(page.hardware),
             macs=macs,
         )
 
@@ -959,8 +1145,7 @@ class TpLink(BaseDriver):
         info = self.info()
         if self._is_legacy():
             return self._legacy_status(info)
-        data = self._read("admin/status?form=all")
-        data = data if isinstance(data, dict) else {}
+        data = self._status_data()
         ipv4 = self._try("admin/network?form=status_ipv4")
         ipv4 = ipv4 if isinstance(ipv4, dict) else {}
 
@@ -996,7 +1181,7 @@ class TpLink(BaseDriver):
         )
 
     def _legacy_status(self, info: RouterInfo) -> Status:
-        page = parse_status_page(self._legacy_page("StatusRpm.htm"))
+        page = parse_status_page(self._legacy_page(LEGACY_STATUS))
         wan_values = page.wan
 
         def at(index: int) -> Any:
@@ -1075,14 +1260,20 @@ class TpLink(BaseDriver):
         }
 
     def _devices_modern(self) -> dict[str, Device]:
-        data = self._read("admin/status?form=all")
-        data = data if isinstance(data, dict) else {}
-        by_mac: dict[str, Device] = {}
-        for key in (
+        data = self._status_data()
+        keys = (
             "access_devices_wired",
             "access_devices_wireless_host",
             "access_devices_wireless_guest",
-        ):
+        )
+        if not any(isinstance(data.get(key), (list, dict)) for key in keys):  # {} is an empty one
+            raise RouterError(
+                what="the TP-Link router's status page has no client lists",
+                why=f"keys present: {_shown(', '.join(sorted(map(str, data))[:8]))}",
+                how="an empty network is an empty list, not a missing one; report the model",
+            )
+        by_mac: dict[str, Device] = {}
+        for key in keys:
             for row in _list_of(data.get(key, [])):
                 device = _client_of(row, wired=key == "access_devices_wired")
                 if device is not None:
@@ -1112,27 +1303,29 @@ class TpLink(BaseDriver):
         return out
 
     def leases(self) -> list[Lease]:
-        reserved = {r.mac: r for r in self.reservations()}
+        # a reservation is what a lease at ITS address is; a MAC whose rule moved still holds
+        # its old address as an ordinary lease until it renews
+        reserved = {(r.mac, r.ip): r for r in self.reservations()}
         out: list[Lease] = []
-        seen: set[str] = set()
+        seen: set[tuple[str, str]] = set()
         for row in self._dhcp_rows():
             mac, ip = _mac_or_none(row.get("macaddr")), _clean_ip(row.get("ipaddr"))
             if not mac or not ip:
                 continue
-            seen.add(mac)
+            seen.add((mac, ip))
             out.append(
                 Lease(
                     mac=mac,
                     ip=ip,
                     hostname=_name_or_none(row.get("name")),
-                    kind="reservation" if mac in reserved else "dynamic",
+                    kind="reservation" if (mac, ip) in reserved else "dynamic",
                     expires=_expiry(_remaining_s(row.get("leasetime"))),
                 )
             )
-        for mac, res in reserved.items():
-            if mac not in seen:
+        for (mac, ip), res in reserved.items():
+            if (mac, ip) not in seen:
                 out.append(
-                    Lease(mac=mac, ip=res.ip, hostname=res.name, kind="reservation", active=False)
+                    Lease(mac=mac, ip=ip, hostname=res.name, kind="reservation", active=False)
                 )
         return out
 
@@ -1154,6 +1347,14 @@ class TpLink(BaseDriver):
             "POST", path, kind="write", json_body=dict(params), headers=self._headers()
         )
 
+    def _answer_problem(self, body: str) -> RouterCliError | None:
+        """What is wrong with a write's answer (empty, refused, not understood), or None."""
+        try:
+            self._envelope(body, self._luci)
+        except RouterCliError as exc:
+            return exc
+        return None
+
     def _fresh_reservation_rows(self) -> list[dict[str, Any]]:
         self._memo.pop("admin/dhcps?form=reservation|load", None)
         return _list_of(self._read("admin/dhcps?form=reservation", "load"), "list")
@@ -1161,39 +1362,72 @@ class TpLink(BaseDriver):
     def _reservation_plan(
         self,
         summary: str,
+        mac: str,
         rows: list[dict[str, Any]],
         make: Callable[[list[dict[str, Any]]], dict[str, str] | None],
         stored: Callable[[list[dict[str, Any]]], bool],
     ) -> WritePlan:
         """Send what ``make`` builds from the table as it is *when sent*, then check the
         router's answer and read the table back (some firmware answers ``success`` to an
-        insert into a full table and stores nothing)."""
+        insert into a full table and stores nothing). The firmware's remove names a row by its
+        position and has no "only if it is still this row": the table is re-read right before
+        the request and ``make`` checks the row's MAC and address in it, and afterwards no
+        reservation but ``mac``'s may be missing — a window of one round trip stays open, and
+        if another admin's edit lands in it the loss is reported, not hidden."""
         first = make(rows)
         assert first is not None
         flavour = "AES-encrypted and signed" if self._luci and self._luci.encrypted else "JSON"
         shown = ", ".join(f"{k}={v}" for k, v in first.items())
 
-        answer: dict[str, str] = {}
+        answer: dict[str, Any] = {}
+        before: list[tuple[str | None, str | None]] = []
 
         def send(transport: Transport, previous: str) -> list[HttpRequest]:
             if isinstance(transport, DryRunTransport):
                 return []  # the executor is a dry run: nothing is built, nothing is sent
-            params = make(self._fresh_reservation_rows())
+            table = self._fresh_reservation_rows()
+            params = make(table)
             if params is None:
                 raise RouterError(
                     what="the reservation table changed since the plan was made",
                     why="the rule to change is no longer there",
                     how="nothing was sent; run the command again",
                 )
-            # sent here, not returned: errors of this request must not print the session
-            answer["body"] = self._send(self._write_request(params))
+            if params.get("operation") == "remove":  # the one write that goes by row position
+                before[:] = _pairs(table)
+            request = self._write_request(params)
+            try:  # sent here, not returned: errors of this request must not print the session
+                answer["body"] = self._send(request)
+            except RouterCliError as exc:
+                if not before:
+                    raise
+                # A remove whose answer was lost may have been applied (to another row, even):
+                # the read-back below still runs, and then this error is raised.
+                answer["error"] = exc
             return []
 
         def verify(transport: Transport, previous: str) -> list[HttpRequest]:
             if isinstance(transport, DryRunTransport):
                 return []  # a dry run sent nothing and has no answer to check
-            self._envelope(answer.get("body", ""), self._luci)  # empty or refused: an error
-            if not stored(self._fresh_reservation_rows()):
+            answered = answer.get("error") or self._answer_problem(answer.get("body", ""))
+            try:
+                table = self._fresh_reservation_rows()
+            except RouterCliError:
+                if answered is not None:
+                    raise answered from None  # the outcome is unknown, and so it is said
+                raise
+            lost = _lost_rows(before, table, mac)
+            if lost:
+                raise RouterError(
+                    what=f"the TP-Link router removed other reservations than {mac}'s",
+                    why="no longer in the table: " + ", ".join(f"{m} {i}" for m, i in lost),
+                    how="a remove names the row by position and the router cannot do it only "
+                    "if the row is still the one read: another edit hit the same moment. "
+                    "Check the web UI and `router reserve` what is missing",
+                )
+            if answered is not None:
+                raise answered
+            if not stored(table):
                 raise RouterError(
                     what="the TP-Link router answered success but the reservation table does "
                     "not show the change",
@@ -1283,7 +1517,7 @@ class TpLink(BaseDriver):
             summary = f"update the reservation of {mac}: {was} -> {ip}{labelled}" + (
                 "" if _enabled(existing) else " (and enable it)"
             )
-        return self._reservation_plan(summary, rows, make, stored)
+        return self._reservation_plan(summary, mac, rows, make, stored)
 
     def plan_unreserve(self, mac: str) -> WritePlan:
         self._require_modern("static leases")
@@ -1294,10 +1528,26 @@ class TpLink(BaseDriver):
             raise MissingTargetError(
                 what=f"{mac} has no static lease", why="", how="`router leases`"
             )
+        planned_ip = _clean_ip(row.get("ip"))
+        if planned_ip is None:
+            raise RouterError(
+                what=f"the reservation of {mac} has an address router-cli cannot read",
+                why="a remove is confirmed against the row's MAC and address, and this row has "
+                "no valid address",
+                how="remove it in the router's web UI",
+            )
 
         def make(table: list[dict[str, Any]]) -> dict[str, str] | None:
             for index, candidate in enumerate(table):
                 if _mac_or_none(candidate.get("mac")) == mac:
+                    now = _clean_ip(candidate.get("ip"))
+                    if now != planned_ip:  # not the rule the owner confirmed
+                        raise RouterError(
+                            what=f"the reservation of {mac} changed since the plan was made",
+                            why=f"it was {planned_ip} and is now {now}",
+                            how="nothing was sent; look at `router leases --reserved` and run "
+                            "the command again",
+                        )
                     return {
                         "operation": "remove",
                         "key": str(candidate.get("mac")),
@@ -1309,12 +1559,25 @@ class TpLink(BaseDriver):
             return self._rule_for(table, mac) is None
 
         return self._reservation_plan(
-            f"remove the reservation of {mac} ({row.get('ip')})", rows, make, gone
+            f"remove the reservation of {mac} ({planned_ip})", mac, rows, make, gone
         )
 
     @staticmethod
     def _rule_for(rows: list[dict[str, Any]], mac: str) -> dict[str, Any] | None:
         return next((r for r in rows if _mac_or_none(r.get("mac")) == mac), None)
+
+
+def _pairs(rows: list[dict[str, Any]]) -> list[tuple[str | None, str | None]]:
+    """(MAC, address) of every row: what a reservation is, whatever its row position."""
+    return [(_mac_or_none(r.get("mac")), _clean_ip(r.get("ip"))) for r in rows]
+
+
+def _lost_rows(
+    before: list[tuple[str | None, str | None]], table: list[dict[str, Any]], mac: str
+) -> list[tuple[str | None, str | None]]:
+    """The reservations of ``before`` whose MAC (other than ``mac``) is gone from ``table``."""
+    present = {m for m, _ in _pairs(table)}
+    return [(m, i) for m, i in before if m != mac and m not in present]
 
 
 def _enabled(rule: dict[str, Any]) -> bool:
@@ -1343,4 +1606,5 @@ def _failure(envelope: dict[str, Any]) -> RouterCliError:
         )
     refusal = _Refused(what="the TP-Link router refused the request", why=why, how="")
     refusal.details = inner
+    refusal.code = code.lower()
     return refusal

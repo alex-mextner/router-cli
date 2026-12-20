@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from helpers import FIXTURES, creds
+from loopback import serving
 from tp_link_fakes import (
     BASE,
     DIR,
@@ -40,7 +41,7 @@ from router_cli._errors import (
 )
 from router_cli.drivers import tp_link
 from router_cli.drivers.base import Deferred, WritePlan, execute
-from router_cli.drivers.tp_link import TpLink
+from router_cli.drivers.tp_link import LoginLockedError, TpLink
 from router_cli.drivers.tp_link_crypto import (
     aes_cbc_decrypt,
     aes_cbc_encrypt,
@@ -49,7 +50,7 @@ from router_cli.drivers.tp_link_crypto import (
     rsa_encrypt_pieces_hex,
 )
 from router_cli.drivers.tp_link_legacy import js_array
-from router_cli.http import DryRunTransport, HttpRequest
+from router_cli.http import DryRunTransport, HttpRequest, HttpTransport
 
 
 def driver(fake: Any, user: str = "admin", login: str = TEST_LOGIN) -> TpLink:
@@ -209,13 +210,18 @@ def test_aes_login_does_the_documented_handshake() -> None:
     assert not d.session_active()
     d.login("admin", TEST_LOGIN)  # the fake decrypts and verifies sign, counter, MD5, body
     assert d.session_active() and fake.logins == 1
-    assert [r.path.split("form=")[1].split("&")[0] for r in fake.sent] == ["keys", "auth", "login"]
+    assert [r.path.split("form=")[1].split("&")[0] for r in fake.sent] == [
+        "keys",
+        "auth",
+        "login",
+        "all",  # the status page: a login counts once the session has read something
+    ]
     assert all(r.method == "POST" for r in fake.sent)
     for request in fake.sent:
         wire = request.body().decode() + request.path
         assert TEST_LOGIN not in wire
-        assert request.kind == "login"
-    assert fake.sent[-1].secret_fields == {"sign", "data"}
+    assert [r.kind for r in fake.sent] == ["login", "login", "login", "read"]
+    assert fake.sent[2].secret_fields == {"sign", "data"}
 
 
 def test_login_asks_for_a_fresh_key_each_time() -> None:
@@ -234,8 +240,9 @@ def test_rsa_only_login_encrypts_the_password_and_reads_plain_json() -> None:
         "keys",
         "auth",
         "login",
+        "all",
     ]
-    login = fake.sent[-1]
+    login = fake.sent[2]
     assert TEST_LOGIN not in login.body().decode()
     assert login.secret_fields == {"password"}
     assert d.info().firmware.startswith("1.0.0 Build")
@@ -243,7 +250,7 @@ def test_rsa_only_login_encrypts_the_password_and_reads_plain_json() -> None:
     assert read.json_body == {"operation": "read"} and read.kind == "read"
 
 
-@pytest.mark.parametrize("mode", ["http500", "html", "partial"])
+@pytest.mark.parametrize("mode", ["http500", "html", "partial", "busy"])
 def test_a_broken_handshake_is_not_mistaken_for_rsa_only_firmware(mode: str) -> None:
     fake = LuciFake()
     fake.auth_mode = mode
@@ -261,11 +268,8 @@ def test_a_router_that_says_it_has_no_signing_form_is_rsa_only(mode: str) -> Non
     fake.auth_mode = mode
     d = driver(fake)
     d.login("admin", TEST_LOGIN)
-    assert (
-        d.session_active()
-        and fake.sent[-1].json_body is None
-        and fake.sent[-1].fields[0][0] == "operation"
-    )
+    login = next(r for r in fake.sent if r.path.endswith("form=login"))
+    assert d.session_active() and login.json_body is None and login.fields[0][0] == "operation"
 
 
 @pytest.mark.parametrize("stok", ["../x", "a?b=c", "a b", "", "x" * 200])
@@ -532,8 +536,8 @@ def test_an_encrypted_session_accepts_no_plain_success() -> None:
     fake = LuciFake()
     fake.plain_success = True  # something that is not the router answers in clear
     with pytest.raises(RouterError) as caught:
-        logged_in(fake).reservations()
-    assert "not encrypted" in caught.value.what
+        logged_in(fake).reservations()  # it already fails the login's own read
+    assert "not encrypted" in caught.value.why
 
 
 def test_errors_never_carry_the_session_token() -> None:
@@ -554,7 +558,7 @@ def test_errors_never_carry_the_session_token() -> None:
 def test_a_locked_login_says_for_how_long_and_a_wrong_one_says_what_was_counted() -> None:
     locked = LuciFake()
     locked.lock_seconds = 280
-    with pytest.raises(NotLoggedInError) as caught:
+    with pytest.raises(LoginLockedError) as caught:
         driver(locked).login("admin", TEST_LOGIN)
     assert "locked" in caught.value.what and "280 s" in caught.value.why
     assert "do not retry" in caught.value.how
@@ -913,6 +917,7 @@ def test_a_legacy_login_whose_session_cannot_read_is_not_a_login() -> None:
     with pytest.raises(NotLoggedInError):
         d.login("admin", TEST_LOGIN)
     assert not d.session_active() and not list(fake.cookies) and fake.logins == 1
+    assert fake.logouts == 1  # the session the router opened is not left open
 
 
 def test_a_legacy_page_that_is_not_the_data_page_is_not_an_empty_table() -> None:
@@ -972,13 +977,16 @@ def test_the_legacy_cookie_is_matched_for_ip_and_single_label_hosts() -> None:
         assert request.get_header("Cookie") == "Authorization=Basic%20abc", host
 
 
-def test_a_page_that_claims_more_rows_than_it_has_is_read_as_far_as_it_goes() -> None:
+@pytest.mark.parametrize("read", ["leases", "devices"])
+def test_a_legacy_dhcp_table_with_fewer_rows_than_announced_is_refused(read: str) -> None:
     fake = LegacyFake()
     fake.pages["AssignedIpAddrListRpm.htm"] = (
         'var DHCPDynList = new Array("a","02-00-00-00-00-51", "192.168.0.81", "00:01:00", 0,0 );'
-        "var DHCPDynPara = new Array(1000000000, 4, 0,0 );"
+        "var DHCPDynPara = new Array(3, 4, 0,0 );"  # three announced, one there
     )
-    assert [lease.ip for lease in logged_in(fake).leases() if lease.active] == ["192.168.0.81"]
+    with pytest.raises(RouterError) as caught:
+        getattr(logged_in(fake), read)()  # a short table would mark its missing clients offline
+    assert "3" in caught.value.why and "1" in caught.value.why
 
 
 def test_legacy_logout_and_unsupported_writes() -> None:
@@ -1110,3 +1118,615 @@ def test_a_failed_legacy_client_list_fails_the_poll_instead_of_dropping_wired_cl
 
     with pytest.raises(RouterError):
         logged_in(NoClients()).devices()
+
+
+# ── review findings: the session, the handshake, the tables, the text ────────
+def _forms(fake: LuciFake) -> list[str]:
+    return [r.path.split("form=")[1].split("&")[0] for r in fake.sent]
+
+
+def test_legacy_requests_never_put_the_path_token_in_a_referer() -> None:
+    fake = LegacyFake()
+    d = logged_in(fake)
+    d.devices()
+    d.end_session()
+    referers = [dict(r.headers).get("Referer", "") for r in fake.sent]
+    assert referers and all(fake.TOKEN not in referer for referer in referers)
+    assert all(referer.startswith(BASE + "/") for referer in referers)
+
+
+@pytest.mark.parametrize(
+    ("base", "request_url", "sent"),
+    [
+        ("http://192.168.0.1", "http://192.168.0.1/userRpm/StatusRpm.htm", True),
+        ("http://192.168.0.1", "http://192.168.0.1:8080/userRpm/StatusRpm.htm", False),
+        ("https://192.168.0.1", "https://192.168.0.1/userRpm/StatusRpm.htm", True),
+        ("https://192.168.0.1", "http://192.168.0.1/userRpm/StatusRpm.htm", False),
+        ("https://192.168.0.1", "https://192.168.0.1:8443/userRpm/StatusRpm.htm", False),
+        ("http://192.168.0.1:8080", "http://192.168.0.1:8080/userRpm/StatusRpm.htm", True),
+        ("http://192.168.0.1:8080", "http://192.168.0.1/userRpm/StatusRpm.htm", False),
+    ],
+)
+def test_the_legacy_credential_cookie_does_not_follow_a_downgrade_or_another_port(
+    base: str, request_url: str, sent: bool
+) -> None:
+    import urllib.request
+    from http.cookiejar import CookieJar
+
+    fake = LegacyFake()
+    fake.base_url = base
+    fake.cookies = CookieJar()
+    driver(fake)._seed_legacy_cookie("Basic%20abc")
+    request = urllib.request.Request(request_url)
+    fake.cookies.add_cookie_header(request)
+    assert (request.get_header("Cookie") == "Authorization=Basic%20abc") is sent
+
+
+def test_a_wireless_name_that_looks_like_a_mac_is_not_a_router_mac() -> None:
+    fake = LegacyFake()
+    fake.pages["StatusRpm.htm"] = fake.pages["StatusRpm.htm"].replace(
+        '"synthetic-wifi"', '"02-00-00-00-BB-99"'
+    )
+    info = logged_in(fake).info()
+    assert "02:00:00:00:bb:99" not in info.macs
+    assert info.macs == ["02:00:00:00:aa:01", "02:00:00:00:aa:03", "02:00:00:00:aa:02"]
+
+
+@pytest.mark.parametrize("fake_class", [LuciFake, LegacyFake])
+def test_a_session_is_not_renewed_at_an_address_that_is_no_longer_the_router(
+    fake_class: Any,
+) -> None:
+    fake = fake_class()
+    d = logged_in(fake)
+    d.info()  # the session has answered
+    if fake_class is LuciFake:
+        fake.expire_after = fake.served
+    else:
+        fake.expire_next = True
+    fake.root = "<html><title>some other device</title></html>"  # another box took the address
+    looks = len(fake.get_cookies) if fake_class is LegacyFake else 0
+    with pytest.raises(NotLoggedInError) as caught:  # `explain_failure` leaves it as it is
+        d.devices()
+    assert "no new login was sent" in caught.value.how
+    assert fake.logins == 1  # the stored password went to the router once, never to the newcomer
+    if fake_class is LegacyFake:
+        # neither the look at the address nor the logout at the end carries the session cookie
+        assert fake.get_cookies[looks:] == [0] * (len(fake.get_cookies) - looks)
+        assert "change the password" in caught.value.how
+        sent = len(fake.sent)
+        assert d.end_session() is False and len(fake.sent) == sent and fake.logouts == 0
+
+
+@pytest.mark.parametrize("aes", [True, False])
+@pytest.mark.parametrize("fault", ["no cookie", "reads refused", "no status payload"])
+def test_a_login_counts_only_when_the_session_works_and_is_then_closed(
+    aes: bool, fault: str
+) -> None:
+    fake = LuciFake(aes=aes)
+    if fault == "no cookie":
+        fake.sets_cookie, fake.needs_cookie = False, False
+    elif fault == "reads refused":
+        fake.deny_forms = {"admin/status?form=all"}
+    else:
+        fake.data["admin/status?form=all"] = None
+    d = driver(fake)
+    with pytest.raises(RouterError) as caught:
+        d.login("admin", TEST_LOGIN)
+    assert not isinstance(caught.value, NotLoggedInError)
+    assert "nothing was stored" in caught.value.how or "do not retry" in caught.value.how
+    assert not d.session_active() and fake.logins == 1
+    assert fake.logouts == 1  # the session the router opened is not left behind
+
+
+def test_a_working_login_leaves_the_status_page_for_the_first_read() -> None:
+    fake = LuciFake()
+    d = logged_in(fake)
+    d.status()
+    assert _forms(fake).count("all") == 1  # the verifying read is the one the command uses
+
+
+@pytest.mark.parametrize(
+    "key",
+    [["abcdef", "10001"], ["0", "10001"], ["not hex", "10001"], [format(SIGN_N, "x"), "0"]],
+)
+def test_a_malformed_signing_key_is_a_handshake_failure_not_a_traceback(key: list[str]) -> None:
+    fake = LuciFake()
+    fake.sign_key = key
+    with pytest.raises(RouterError) as caught:
+        driver(fake).login("admin", TEST_LOGIN)
+    assert "no password was sent" in caught.value.how and fake.logins == 0
+
+
+def test_a_locked_login_is_not_a_rejected_password_and_keeps_its_wait_time() -> None:
+    locked = LuciFake()
+    locked.lock_seconds = 280
+    with pytest.raises(LoginLockedError) as caught:
+        driver(locked).login("admin", TEST_LOGIN)
+    assert not isinstance(caught.value, NotLoggedInError)  # `router login` must not ask again
+    assert caught.value.exit_code == 8 and "280 s" in caught.value.why
+
+
+def test_the_lock_counter_from_the_router_is_a_number_or_not_shown() -> None:
+    locked = LuciFake()
+    locked.lock_seconds = "\x1b[2J\x07 soon"  # type: ignore[assignment]
+    with pytest.raises(LoginLockedError) as caught:
+        driver(locked).login("admin", TEST_LOGIN)
+    text = f"{caught.value.what} {caught.value.why} {caught.value.how}"
+    assert all(c.isprintable() for c in text) and "soon" not in text
+
+
+def test_login_check_on_a_locked_router_does_not_ask_for_another_password(
+    monkeypatch: pytest.MonkeyPatch, fakelan: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import getpass
+
+    from router_cli import cli, credentials
+
+    mac = "02:00:00:00:aa:01"
+    fake = LuciFake()
+    fake.lock_seconds = 280
+    fakelan.add("192.168.0.1", mac, fake)
+    fakelan.gateway_ip = "192.168.0.1"
+    credentials.store(mac, "tp_link", "admin", TEST_LOGIN)
+
+    def no_prompt(text: str) -> str:
+        raise AssertionError(f"asked for a password after a lockout: {text}")
+
+    monkeypatch.setattr(getpass, "getpass", no_prompt)
+    code = cli.main(["login", "--driver", "tp_link", "--host", "192.168.0.1", "--check"])
+    err = capsys.readouterr().err
+    assert code == 8 and "280 s" in err and fake.logins == 1  # one attempt, no second one
+    entry = credentials.entry(mac)
+    assert entry is not None and entry.password == TEST_LOGIN  # the stored login is untouched
+
+
+@pytest.mark.parametrize("mode", ["http500", "html", "partial", "busy"])
+def test_only_a_confirmed_missing_form_means_rsa_only(mode: str) -> None:
+    fake = LuciFake(aes=False)
+    fake.auth_mode = mode
+    with pytest.raises(RouterError):
+        driver(fake).login("admin", TEST_LOGIN)
+    assert fake.logins == 0
+
+
+@pytest.mark.parametrize("form", ["admin/firmware?form=upgrade", "admin/wireless?form=wireless_2g"])
+def test_an_optional_page_that_times_out_does_not_abort_info(form: str) -> None:
+    class Slow(LuciFake):
+        def send(self, request: HttpRequest) -> str:
+            if form in request.path:
+                raise NetworkError(what="timed out", why="", how="")
+            return super().send(request)
+
+    info = logged_in(Slow()).info()
+    assert info.macs[0] == "02:00:00:00:aa:01"
+
+
+def test_the_statistics_page_timing_out_does_not_abort_devices() -> None:
+    class Slow(LuciFake):
+        def send(self, request: HttpRequest) -> str:
+            if "form=statistics" in request.path:
+                raise NetworkError(what="timed out", why="", how="")
+            return super().send(request)
+
+    macs = {d.mac for d in logged_in(Slow()).devices()}
+    assert "02:00:00:00:00:10" in macs and "02:00:00:00:00:14" not in macs
+
+
+def test_a_status_page_with_no_client_lists_is_not_an_empty_network() -> None:
+    fake = LuciFake()
+    status = fake.data["admin/status?form=all"]
+    fake.data["admin/status?form=all"] = {
+        k: v for k, v in status.items() if not k.startswith("access_devices")
+    }
+    with pytest.raises(RouterError) as caught:
+        logged_in(fake).devices()  # a poll would mark every client offline
+    assert "client" in caught.value.what
+
+
+def test_a_status_page_that_is_null_fails_every_read_that_needs_it() -> None:
+    fake = LuciFake()
+    fake.data["admin/status?form=all"] = None
+    for read in ("devices", "status", "info"):
+        with pytest.raises(RouterError):
+            getattr(driver(fake), read)()
+
+
+def test_text_the_router_supplies_is_escaped_before_it_can_reach_a_terminal() -> None:
+    fake = LuciFake()
+    fake.data["admin/dhcps?form=client"][0]["name"] = "pc\x1b[2J\x07"
+    status = fake.data["admin/status?form=all"]
+    status["access_devices_wired"][0]["hostname"] = "pc\x1b[2J\x07"
+    fake.data["admin/firmware?form=upgrade"]["model"] = "Archer\x1b]0;x\x07"
+    d = logged_in(fake)
+    names = [dev.hostname or "" for dev in d.devices()] + [x.hostname or "" for x in d.leases()]
+    assert "pc\\x1b[2J\\x07" in names
+    assert all(c.isprintable() for name in names for c in name)
+    assert all(c.isprintable() for c in d.info().model)
+
+
+def test_a_legacy_hostname_with_control_characters_is_escaped_too() -> None:
+    fake = LegacyFake()
+    fake.pages["AssignedIpAddrListRpm.htm"] = fake.pages["AssignedIpAddrListRpm.htm"].replace(
+        "synthetic-pc", "pc\x1b[31m"
+    )
+    names = [x.hostname or "" for x in logged_in(fake).leases()]
+    assert all(c.isprintable() for name in names for c in name) and names
+
+
+def test_a_moved_reservation_is_listed_at_its_new_address_not_the_old_lease() -> None:
+    fake = LuciFake()
+    fake.data["admin/dhcps?form=reservation"][0]["ip"] = "192.168.0.60"  # moved; lease still .50
+    leases = [(x.mac, x.ip, x.kind, x.active) for x in logged_in(fake).leases()]
+    assert ("02:00:00:00:00:10", "192.168.0.50", "dynamic", True) in leases
+    assert ("02:00:00:00:00:10", "192.168.0.60", "reservation", False) in leases
+    assert not any(kind == "reservation" and ip == "192.168.0.50" for _, ip, kind, _ in leases)
+
+
+def test_unreserve_refuses_a_row_whose_address_changed_after_the_plan() -> None:
+    fake = LuciFake()
+    d = logged_in(fake)
+    plan = d.plan_unreserve("02:00:00:00:00:10")  # the owner saw 192.168.0.50
+    fake.data["admin/dhcps?form=reservation"][0]["ip"] = "192.168.0.77"  # edited meanwhile
+    with pytest.raises(RouterError) as caught:
+        execute(plan, fake)
+    assert "192.168.0.77" in caught.value.why and fake.writes == []
+
+
+def test_unreserve_says_so_when_the_router_removed_another_row() -> None:
+    fake = LuciFake()
+    d = logged_in(fake)
+    plan = d.plan_unreserve("02:00:00:00:00:10")
+    # the web UI of another admin reorders the table in the instant between our read and the
+    # router handling our (index-based) remove: the router deletes whatever sits at the index
+    fake.before_write = fake.data["admin/dhcps?form=reservation"].reverse
+    with pytest.raises(RouterError) as caught:
+        execute(plan, fake)
+    text = f"{caught.value.what} {caught.value.why}"
+    assert "02:00:00:00:00:16" in text and "02:00:00:00:00:10" in text
+    assert "web UI" in caught.value.how
+
+
+def test_a_legacy_login_over_a_real_socket_keeps_its_cookie_and_leaks_no_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HttpTransport and its cookie jar, not a fake: the credential cookie is bound to the
+    router's port and still reaches the router; no request's Referer names the path token."""
+    from http.server import BaseHTTPRequestHandler
+
+    seen: list[tuple[str, str, str]] = []  # (path, Cookie header, Referer)
+    token = LegacyFake.TOKEN
+
+    class Router(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            cookie_header = self.headers.get("Cookie", "")
+            seen.append((self.path, cookie_header, self.headers.get("Referer", "")))
+            if self.path == "/":
+                body = page("legacy/root.html")
+            elif not cookie_header.startswith("Authorization=Basic%20"):
+                self.send_error(401)
+                return
+            elif self.path.startswith("/userRpm/LoginRpm.htm"):
+                body = page("legacy/login_ok.html")
+            elif self.path == f"/{token}/userRpm/StatusRpm.htm":
+                body = page("legacy/StatusRpm.htm")
+            else:
+                body = ""
+            data = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with serving(Router, None, monkeypatch) as base:
+        d = TpLink(HttpTransport(base, timeout=5), creds("admin", TEST_LOGIN))
+        d.login("admin", TEST_LOGIN)
+        assert d.info().model == "TL-WR841N"
+        d.end_session()
+    assert [path for path, _, _ in seen if token in path], "the session pages were reached"
+    assert all(token not in referer for _, _, referer in seen)
+    assert all(cookie.startswith("Authorization=") for path, cookie, _ in seen if token in path)
+
+
+# ── review round 2 ───────────────────────────────────────────────────────────
+@pytest.mark.parametrize("flavour", [True, False])
+def test_the_first_command_reads_each_page_once_whichever_way_it_logged_in(flavour: bool) -> None:
+    fake = LuciFake(aes=flavour)
+    driver(fake).status()  # no explicit login: the command logs in, and the login read the status
+    assert fake.reads.count("admin/status?form=all") == 1
+
+
+def test_the_first_legacy_command_reads_each_page_once() -> None:
+    fake = LegacyFake()
+    driver(fake).info()
+    assert sum(r.path.endswith("StatusRpm.htm") for r in fake.sent) == 1
+
+
+def test_a_lock_named_by_its_error_code_needs_no_countdown(
+    monkeypatch: pytest.MonkeyPatch, fakelan: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import getpass
+
+    from router_cli import cli, credentials
+
+    mac = "02:00:00:00:aa:01"
+    fake = LuciFake()
+    fake.lock_code = "exceeded max attempts"
+    fakelan.add("192.168.0.1", mac, fake)
+    fakelan.gateway_ip = "192.168.0.1"
+    credentials.store(mac, "tp_link", "admin", TEST_LOGIN)
+    monkeypatch.setattr(getpass, "getpass", lambda text: pytest.fail(f"asked again: {text}"))
+    code = cli.main(["login", "--driver", "tp_link", "--host", "192.168.0.1", "--check"])
+    assert code == 8 and fake.logins == 1
+    assert "locked" in capsys.readouterr().err
+
+
+def test_a_signing_answer_that_is_not_an_object_is_not_a_missing_form() -> None:
+    fake = LuciFake(aes=False)
+    fake.auth_mode = "list"
+    with pytest.raises(RouterError) as caught:
+        driver(fake).login("admin", TEST_LOGIN)
+    assert "malformed" in caught.value.why and fake.logins == 0
+
+
+def test_a_status_answer_that_is_some_other_object_is_not_a_login() -> None:
+    fake = LuciFake()
+    fake.data["admin/status?form=all"] = {"message": "maintenance"}
+    d = driver(fake)
+    with pytest.raises(RouterError):
+        d.login("admin", TEST_LOGIN)
+    assert not d.session_active() and fake.logouts == 1
+
+
+def test_empty_client_tables_in_the_object_shape_are_an_empty_network_not_an_error() -> None:
+    fake = LuciFake()
+    status = fake.data["admin/status?form=all"]
+    for key in ("access_devices_wired", "access_devices_wireless_host"):
+        status[key] = {}
+    status["access_devices_wireless_guest"] = {}
+    assert {d.mac for d in logged_in(fake).devices()} >= {"02:00:00:00:00:10"}  # from DHCP
+
+
+def test_keys_of_a_malformed_status_page_are_not_printed_raw() -> None:
+    fake = LuciFake()
+    fake.data["admin/status?form=all"] = {"lan_macaddr": "02-00-00-00-AA-01", "x\x1b[2Jy": []}
+    with pytest.raises(RouterError) as caught:
+        logged_in(fake).devices()
+    assert all(c.isprintable() for c in f"{caught.value.what} {caught.value.why}")
+
+
+@pytest.mark.parametrize(
+    "page_text",
+    [
+        "var DHCPDynList = new Array(0,0 );var DHCPDynPara = new Array(3, 4, 0,0 );",
+        "var DHCPDynList = new Array(0,0 );var DHCPDynPara = new Array(3, -4, 0,0 );",
+        'var DHCPDynList = new Array("a","02-00-00-00-00-51", "192.168.0.81", "1:0:0", 0,0 );'
+        "var DHCPDynPara = new Array(3, -4, 0,0 );",
+    ],
+)
+def test_an_announced_dhcp_table_cannot_be_emptied_by_an_empty_or_broken_list(
+    page_text: str,
+) -> None:
+    fake = LegacyFake()
+    fake.pages["AssignedIpAddrListRpm.htm"] = page_text
+    with pytest.raises(RouterError):
+        logged_in(fake).leases()
+
+
+def test_a_remove_that_hit_another_row_is_reported_even_when_the_answer_is_empty() -> None:
+    fake = LuciFake()
+    d = logged_in(fake)
+    plan = d.plan_unreserve("02:00:00:00:00:10")
+    fake.before_write = fake.data["admin/dhcps?form=reservation"].reverse
+    fake.empty_write_answer = True
+    with pytest.raises(RouterError) as caught:
+        execute(plan, fake)
+    assert "02:00:00:00:00:16" in caught.value.why
+
+
+def test_an_insert_is_not_blamed_for_a_row_another_admin_deleted() -> None:
+    fake = LuciFake()
+    d = logged_in(fake)
+    plan = d.plan_reserve("02:00:00:00:00:20", "192.168.0.60", None)
+    rows = fake.data["admin/dhcps?form=reservation"]
+    fake.before_write = lambda: rows.pop()  # someone deletes the disabled rule meanwhile
+    execute(plan, fake)  # an insert goes by key: our write cannot have removed it
+    assert any(r["mac"] == "02-00-00-00-00-20" for r in rows)
+
+
+# ── review round 3 ───────────────────────────────────────────────────────────
+def test_a_web_server_restarting_is_not_a_device_swap_and_raises_no_alarm() -> None:
+    class Restarting(LegacyFake):
+        def get(self, path: str) -> str:
+            if self.dead:
+                raise http_error(503, path)
+            return super().get(path)
+
+    fake = Restarting()
+    d = logged_in(fake)
+    d.info()
+    fake.expire_next = True
+    fake.dead = True
+    with pytest.raises(RouterError) as caught:
+        d.devices()
+    assert "503" in caught.value.what and "change the password" not in caught.value.how
+    assert fake.logins == 1
+
+
+def test_a_router_that_times_out_during_the_login_check_is_unreachable_not_not_understood() -> None:
+    class Slow(LuciFake):
+        def send(self, request: HttpRequest) -> str:
+            if "form=all" in request.path:
+                raise NetworkError(what="timed out", why="", how="")
+            return super().send(request)
+
+    fake = Slow()
+    d = driver(fake)
+    with pytest.raises(NetworkError):
+        d.login("admin", TEST_LOGIN)
+    assert not d.session_active() and fake.logouts == 1
+
+
+@pytest.mark.parametrize("flavour", ["modern", "legacy"])
+def test_a_page_this_account_may_not_read_does_not_cost_a_second_login(flavour: str) -> None:
+    if flavour == "modern":
+        fake: Any = LuciFake()
+        fake.deny_forms = {"admin/dhcps?form=reservation"}
+    else:
+
+        class NoReservations(LegacyFake):
+            def send(self, request: HttpRequest) -> str:
+                if "FixMapCfgRpm" in request.path:
+                    raise http_error(403, request.path)
+                return super().send(request)
+
+        fake = NoReservations()
+    d = logged_in(fake)
+    with pytest.raises(RouterError):
+        d.reservations()  # the status page the login read still works: the page is forbidden
+    assert fake.logins == 1
+
+
+def test_a_page_refused_because_the_session_ended_still_renews_it_once() -> None:
+    fake = LuciFake()
+    d = logged_in(fake)
+    fake.expire_after = fake.served
+    assert d.reservations()
+    assert fake.logins == 2
+
+
+@pytest.mark.parametrize("answer", [{"key": []}, {"key": None}, {"key": ""}])
+def test_a_signing_key_that_is_present_but_empty_is_not_a_missing_form(
+    answer: dict[str, Any],
+) -> None:
+    fake = LuciFake(aes=False)
+    fake.auth_mode = "ok"
+    fake.auth_answer = answer
+    with pytest.raises(RouterError):
+        driver(fake).login("admin", TEST_LOGIN)
+    assert fake.logins == 0
+
+
+def test_the_rsa_key_must_hold_the_53_byte_pieces_it_will_be_asked_to() -> None:
+    assert TpLink._key_pair([format(2**505 + 1, "x"), "10001"], "key") == (2**505 + 1, 65537)
+    with pytest.raises(RouterError):
+        TpLink._key_pair([format(2**503 + 1, "x"), "10001"], "key")  # 63 bytes
+
+
+@pytest.mark.parametrize(
+    "para",
+    ["new Array(3, 2, 0,0 )", "new Array(3, 3, 0,0 )", "new Array(3, 5, 0,0 )"],
+)
+def test_a_dhcp_table_with_another_row_width_is_refused_not_emptied(para: str) -> None:
+    fake = LegacyFake()
+    fake.pages["AssignedIpAddrListRpm.htm"] = fake.pages["AssignedIpAddrListRpm.htm"].replace(
+        "new Array(\n3,\n4,\n0,0 )", para
+    )
+    assert para in fake.pages["AssignedIpAddrListRpm.htm"]
+    with pytest.raises(RouterError) as caught:
+        logged_in(fake).leases()
+    assert "width" in caught.value.what
+
+
+def test_a_dhcp_table_that_announces_fewer_rows_than_it_lists_is_read_whole() -> None:
+    fake = LegacyFake()
+    fake.pages["AssignedIpAddrListRpm.htm"] = fake.pages["AssignedIpAddrListRpm.htm"].replace(
+        "new Array(\n3,\n4,\n0,0 )", "new Array(1, 4, 0,0 )"
+    )
+    leases = [lease for lease in logged_in(fake).leases() if lease.active]
+    assert len(leases) == 3
+
+
+def test_text_of_a_refused_table_or_login_answer_is_escaped() -> None:
+    fake = LuciFake()
+    fake.data["admin/dhcps?form=reservation"] = {"\x1b]52;c;x\x07": []}
+    with pytest.raises(RouterError) as caught:
+        logged_in(fake).reservations()
+    assert all(c.isprintable() for c in f"{caught.value.what} {caught.value.why}")
+    legacy = LegacyFake()
+    legacy.login_answer = "<html>\x1b[31mdenied\x07</html>"
+    with pytest.raises(NotLoggedInError) as login:
+        driver(legacy).login("admin", TEST_LOGIN)
+    assert all(c.isprintable() for c in f"{login.value.what} {login.value.why}")
+
+
+def test_unreserve_refuses_a_row_whose_address_it_cannot_read() -> None:
+    fake = LuciFake()
+    fake.data["admin/dhcps?form=reservation"][0]["ip"] = "192.168.0.\x1b[31m1"
+    d = logged_in(fake)
+    with pytest.raises(RouterError) as caught:
+        d.plan_unreserve("02:00:00:00:00:10")
+    assert "\x1b" not in f"{caught.value.what} {caught.value.why}" and fake.writes == []
+
+
+class _LosesTheAnswer(LuciFake):
+    """The router applies a write and then the connection drops."""
+
+    def _write(self, form: str, params: dict[str, str], operation: str | None) -> str:
+        super()._write(form, params, operation)
+        raise NetworkError(what="connection reset", why="", how="")
+
+
+def test_a_remove_whose_answer_is_lost_still_reports_a_row_that_went_with_it() -> None:
+    fake = _LosesTheAnswer()
+    d = logged_in(fake)
+    plan = d.plan_unreserve("02:00:00:00:00:10")
+    fake.before_write = fake.data["admin/dhcps?form=reservation"].reverse
+    with pytest.raises(RouterError) as caught:
+        execute(plan, fake)
+    assert "02:00:00:00:00:16" in caught.value.why
+
+
+def test_a_remove_whose_answer_is_lost_otherwise_reports_the_lost_answer() -> None:
+    fake = _LosesTheAnswer()
+    plan = logged_in(fake).plan_unreserve("02:00:00:00:00:10")
+    with pytest.raises(NetworkError):
+        execute(plan, fake)
+    assert len(fake.writes) == 1  # read back, never sent twice
+
+
+def test_another_admins_edit_of_a_different_rows_address_is_not_our_deletion() -> None:
+    fake = LuciFake()
+    d = logged_in(fake)
+    plan = d.plan_unreserve("02:00:00:00:00:10")
+    rows = fake.data["admin/dhcps?form=reservation"]
+    fake.before_write = lambda: rows[1].update(ip="192.168.0.99")
+    execute(plan, fake)
+    assert [r["mac"] for r in rows] == ["02-00-00-00-00-16"]
+
+
+def test_an_empty_list_for_the_signing_form_is_luci_writing_an_empty_table() -> None:
+    fake = LuciFake(aes=False)
+    fake.auth_mode = "empty-list"
+    d = driver(fake)
+    d.login("admin", TEST_LOGIN)
+    assert d.session_active()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [[format(2**4200 + 1, "x"), "10001"], [format(2**600 + 1, "x"), format(2**40 + 1, "x")]],
+)
+def test_an_rsa_key_too_big_to_be_a_routers_is_refused_before_any_work_is_done(
+    key: list[str],
+) -> None:
+    with pytest.raises(RouterError):
+        TpLink._key_pair(key, "key")
+
+
+def test_a_probe_that_cannot_tell_if_the_session_is_gone_is_not_a_forbidden_page() -> None:
+    class Down(LuciFake):
+        def send(self, request: HttpRequest) -> str:
+            if self.dead and "form=" in request.path and "logout" not in request.path:
+                raise NetworkError(what="timed out", why="", how="")
+            return super().send(request)
+
+    fake = Down()
+    fake.dead = False  # type: ignore[attr-defined]
+    d = logged_in(fake)
+    fake.deny_forms = {"admin/dhcps?form=client"}
+    fake.dead = True  # type: ignore[attr-defined]
+    with pytest.raises(NetworkError):
+        d.devices()  # not "a firmware without a client list": the poll fails
