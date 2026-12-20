@@ -1,0 +1,19 @@
+{
+  "release": "5.0.12",
+  "sandbox": "stable",
+  "title": "5.0.12",
+  "arch": "mips",
+  "ndm": {"exact": "0-1", "cdate": "1 Jan 2026"},
+  "bsp": {"exact": "0-1", "cdate": "1 Jan 2026"},
+  "ndw": {"version": "5.0.12", "features": "wifi5ghz,wifi_ac,hwnat", "components": "base,dhcpd,ip6,mws"},
+  "manufacturer": "Keenetic Ltd.",
+  "vendor": "Keenetic",
+  "series": "KN-0000",
+  "model": "Test Router (KN-0000)",
+  "hw_version": "10000",
+  "hw_type": "router",
+  "hw_id": "KN-0000",
+  "device": "Test Router",
+  "region": "RU",
+  "description": "Keenetic Test Router"
+}

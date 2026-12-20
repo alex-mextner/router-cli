@@ -1,0 +1,7 @@
+{
+  "lease": [
+    {"ip": "192.168.0.50", "mac": "02:00:00:00:20:01", "hostname": "test-pc", "expires": "infinity"},
+    {"ip": "192.168.0.51", "mac": "02:00:00:00:20:02", "hostname": "test-phone", "expires": 3000},
+    {"ip": "192.168.0.52", "mac": "02:00:00:00:20:03", "hostname": "test-sensor", "expires": 600}
+  ]
+}

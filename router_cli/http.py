@@ -80,6 +80,32 @@ DANGEROUS_PATH_WORDS = (
 REDACTED = "<redacted>"
 
 
+class HttpStatusError(RouterError):
+    """The router answered with an HTTP error status, and the answer carried headers a driver
+    may need (Keenetic names its login challenge in the headers of a 401). Still a
+    ``RouterError``: callers that do not care about the status catch it as before."""
+
+    def __init__(
+        self,
+        what: str,
+        why: str,
+        how: str,
+        status: int,
+        headers: tuple[tuple[str, str], ...] = (),
+    ) -> None:
+        super().__init__(what, why, how)
+        self.status = status
+        # header names lower-cased; repeated headers (Set-Cookie, WWW-Authenticate) kept
+        self.headers = tuple((name.lower(), value) for name, value in headers)
+
+    def header(self, name: str) -> str | None:
+        """The first value of a response header, or None."""
+        return next((v for n, v in self.headers if n == name.lower()), None)
+
+    def header_all(self, name: str) -> list[str]:
+        return [v for n, v in self.headers if n == name.lower()]
+
+
 @dataclass(frozen=True)
 class HttpRequest:
     """One HTTP request, fully described before it is sent (so it can be shown instead)."""
@@ -194,6 +220,10 @@ def normalize_base(host: str) -> str:
     if "://" not in host:
         host = "http://" + host
     return host
+
+
+def _header_pairs(exc: urllib.error.HTTPError) -> tuple[tuple[str, str], ...]:
+    return tuple(exc.headers.items()) if exc.headers is not None else ()
 
 
 class _UpgradeToHttps(Exception):
@@ -333,10 +363,12 @@ class HttpTransport:
             self.base_url = f"https://{parts.netloc}"
             return self._do(request, upgraded=True)
         except urllib.error.HTTPError as exc:
-            raise RouterError(
+            raise HttpStatusError(
                 what=f"{request.method} {url} answered HTTP {exc.code}",
                 why=str(exc.reason),
                 how="check the host and driver (`router detect`)",
+                status=exc.code,
+                headers=_header_pairs(exc),
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError, HTTPException) as exc:
             # a gateway that drops the connection mid-answer is unreachable, not a traceback

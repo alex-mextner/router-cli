@@ -1,0 +1,9 @@
+{
+  "station": [
+    {"mac": "02:00:00:00:20:02", "ap": "WifiMaster1/AccessPoint0", "authenticated": true,
+     "txrate": 780, "rxrate": 650, "uptime": 130, "txbytes": 10, "rxbytes": 20, "ht": 80,
+     "mode": "11ac", "gi": 800, "rssi": -50, "mcs": 9},
+    {"mac": "02:00:00:00:20:09", "ap": "WifiMaster0/AccessPoint0", "authenticated": true,
+     "txrate": 54, "uptime": 15, "mode": "11g", "rssi": -80}
+  ]
+}

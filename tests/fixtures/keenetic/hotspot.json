@@ -1,0 +1,49 @@
+{
+  "host": [
+    {
+      "mac": "02:00:00:00:20:01", "via": "02:00:00:00:20:01", "ip": "192.168.0.50",
+      "hostname": "test-pc", "name": "Test PC",
+      "interface": {"id": "Bridge0", "name": "Home", "description": "Home network"},
+      "registered": true, "access": "permit", "schedule": "", "active": true,
+      "rxbytes": 1000, "txbytes": 2000, "uptime": 500, "link": "up", "port": "GigabitEthernet0"
+    },
+    {
+      "mac": "02:00:00:00:20:02", "via": "02:00:00:00:20:02", "ip": "0.0.0.0",
+      "hostname": "test-phone", "name": "Test Phone",
+      "interface": {"id": "Bridge1", "name": "Guest", "description": "Guest network"},
+      "registered": true, "access": "permit", "active": false, "uptime": 0
+    },
+    {
+      "mac": "02:00:00:00:20:02", "via": "02:00:00:00:20:02", "ip": "192.168.0.51",
+      "hostname": "test-phone", "name": "Test Phone",
+      "interface": {"id": "Bridge0", "name": "Home", "description": "Home network"},
+      "registered": true, "access": "permit", "active": true, "link": "up",
+      "ssid": "TESTNET", "ap": "WifiMaster1/AccessPoint0", "authenticated": true,
+      "txrate": 866, "uptime": 120, "ht": 80, "mode": "11ac", "gi": 800, "rssi": -52, "mcs": 9,
+      "security": "wpa2-psk"
+    },
+    {
+      "mac": "02:00:00:00:20:03", "ip": "192.168.0.52", "hostname": "test-sensor",
+      "interface": {"id": "Bridge0", "name": "Home"},
+      "registered": false, "access": "permit", "active": true, "link": "up",
+      "ssid": "TESTNET", "ap": "WifiMaster0/AccessPoint0", "authenticated": true,
+      "txrate": 72, "uptime": 4000, "mode": "11n", "rssi": -71
+    },
+    {
+      "mac": "02:00:00:00:20:04", "ip": "0.0.0.0", "hostname": "", "name": "Old Tablet",
+      "interface": {"id": "Bridge0", "name": "Home"},
+      "registered": true, "access": "permit", "active": false
+    },
+    {
+      "mac": "02:00:00:00:20:05", "ip": "192.168.0.55", "hostname": "mesh-client", "name": "",
+      "interface": {"id": "Bridge0", "name": "Home"},
+      "registered": false, "access": "permit", "active": true, "mws-backhaul": true,
+      "mws": {"ap": "WifiMaster1/AccessPoint0", "rssi": -60, "mode": "11ax", "txrate": 1200, "uptime": 300}
+    },
+    {
+      "mac": "02:00:00:00:30:01", "ip": "192.168.0.2", "hostname": "extender-1",
+      "name": "Test Extender", "interface": {"id": "Bridge0", "name": "Home"},
+      "registered": true, "access": "permit", "active": true, "system-mode": "extender"
+    }
+  ]
+}
