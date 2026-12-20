@@ -1,0 +1,13 @@
+{
+  "remove": ["interface/wifi/registration-table"],
+  "add": {
+    "interface/wireless": [
+      {".id": "*1", "name": "wlan1", "band": "2ghz-b/g/n", "frequency": "2412", "ssid": "synthetic-2g"},
+      {".id": "*2", "name": "wlan2", "frequency": "5180", "ssid": "synthetic-5g"}
+    ],
+    "interface/wireless/registration-table": [
+      {".id": "*1", "interface": "wlan2", "radio-name": "x", "mac-address": "02:00:00:00:21:02", "uptime": "1h", "signal-strength": "-62@6Mbps", "tx-rate": "866.7Mbps-80MHz/2S/SGI", "rx-rate": "720Mbps-80MHz/2S/SGI"},
+      {".id": "*2", "interface": "wlan1", "mac-address": "02:00:00:00:21:03", "uptime": "30m", "signal-strength": "-71", "tx-rate": "72.2Mbps-20MHz/1S/SGI"}
+    ]
+  }
+}

@@ -77,6 +77,9 @@ class RouterInfo:
     firmware: str = ""
     hardware: str = ""
     serial: str = ""
+    # The router's own MACs (lowercase, colon form), its LAN/bridge MAC first, then radios and
+    # other interfaces: what the identity layer matches a device on the LAN against.
+    macs: list[str] = field(default_factory=list)
 
 
 @dataclass
