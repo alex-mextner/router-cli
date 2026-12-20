@@ -35,6 +35,17 @@ DEFAULT_USERS = {
     "openwrt": "root",
     "miwifi": "admin",
     "huawei_hg8xxx": "root",
+    "tp_link": "admin",
+    "mikrotik": "admin",
+    "keenetic": "admin",
+    "asuswrt": "admin",
+}
+
+# Families whose user name has no default: the device names it, so the first login must say it
+# (`router login` refuses without `--user`; everything else just finds no stored user).
+USER_REQUIRED = {
+    "fritzbox": "a FRITZ!Box user is the box's own name (FRITZ!OS shows it for a "
+    "password-only box), not admin",
 }
 
 
@@ -241,7 +252,26 @@ def resolve_user(args: argparse.Namespace, saved: credentials.Entry | None, driv
         getattr(args, "user", None)
         or os.environ.get("ROUTER_CLI_USER")
         or (saved.username if saved else "")
-        or DEFAULT_USERS.get(driver, "admin")
+        or default_user(driver)
+    )
+
+
+def default_user(driver: str) -> str:
+    """The user a login to this family tries when none was named. A family without a default
+    (`USER_REQUIRED`) has none: "" is never a guess that would spend a login attempt."""
+    driver = driver.lower()
+    driver = drivers.ALIASES.get(driver, driver)  # a hand-written entry may say `avm` or `FRITZBOX`
+    if driver in USER_REQUIRED:
+        return ""
+    return DEFAULT_USERS.get(driver, "admin")
+
+
+def user_required(driver: str, host: str) -> UsageError:
+    """The refusal for a login to a family whose user name must be given."""
+    return UsageError(
+        what=f"the {driver} login needs a user name",
+        why=USER_REQUIRED[driver],
+        how=f"pass --user <name>: `router login --driver {driver} --host {host} --user <name>`",
     )
 
 
@@ -262,7 +292,7 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
     mac = target.entry.mac if target.entry else ""
 
     def creds() -> tuple[str, str] | None:
-        secret = credentials.password_for(mac, name, user) if mac else None
+        secret = credentials.password_for(mac, name, user) if mac and user else None
         return (user, secret) if secret else None
 
     return track(cls(transport, creds), args, configured)
@@ -380,7 +410,7 @@ def judge_driver(
     )
     detect = f"`router detect --host {host}` shows what answers"
     if source == "credentials.json":
-        user = DEFAULT_USERS.get(name, "admin")
+        user = DEFAULT_USERS.get(name, "<user>")
         fix = (
             f"run `router login --driver {name} --host {host} --user {user}` (the login "
             f"stored for this router names {wrong}); {detect}"

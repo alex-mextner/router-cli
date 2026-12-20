@@ -38,11 +38,11 @@ router devices --host https://192.168.88.1
 The user defaults to `admin`. Credentials are stored like every other driver's and are sent only
 to a host this driver recognised or was named for.
 
-**HTTPS-only routers:** `credentials.json` keys a router by its bare host, so the `https://`
-scheme is not remembered; pass `--host https://...` (or set `ROUTER_CLI_HOST`) on later commands
-until the credential store keeps the scheme. A redirect to another origin, or from HTTPS back to HTTP, is followed without the
-Authorization header, and a redirect chain that leaves the router's host and then switches to
-HTTPS is refused rather than replayed.
+**HTTPS-only routers:** `router login --host https://...` records the scheme and port the login
+succeeded on, under the router's MAC: later commands (bare `router status`, `diagnose`, after an
+address change too) use that endpoint and refuse to fall back to plain HTTP. A redirect to another
+origin, or from HTTPS back to HTTP, is followed without the Authorization header, and a redirect
+chain that leaves the router's host and then switches to HTTPS is refused rather than replayed.
 
 ## Detection
 

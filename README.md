@@ -554,8 +554,23 @@ reason).
 | Xiaomi / Redmi routers and mesh systems (LuCI JSON API; access-point mode too) | `miwifi` (alias `xiaomi`) | read-only: Wi-Fi clients, mesh node, band, signal, connected time, per-client traffic, the node's uptime (`router status`, `router uptime`, behind its admin login), and `router mesh` health of every node (model, ROM, mode, root/satellite, reachability); verified on a 2-node Mesh System AX3000 NE (firmware 1.0.148 and 1.0.180) |
 | Huawei GPON ONT gateways: HG8145X6, HG8145V5, HG8245, EG8145 (EchoLife) | `huawei_hg8xxx` (aliases `huawei`, `hg8145`, `echolife`) | read-only: status, uptime, WAN, LAN/DHCP, Wi-Fi radios, GPON optics, connected devices, leases. Detection verified live on an HG8145X6-6Te (GET-only: its unauthenticated login page, whose own script defines the login flow implemented here); the login itself and the pages behind it are NOT verified on that firmware: they follow the flow and layout documented for the HG8145V5 |
 
-`router drivers` prints the full capability matrix; `router detect` identifies a host without
-logging in.
+The five drivers below were written from the vendors' public protocol documentation and
+reference material, with **no real device to test against: they are verified against synthetic
+fixtures only** (the same standing as the OpenWrt driver). Each has a page with what it reads,
+what it writes, how it logs in and what is not verified:
+
+| Router | Driver | Reads / writes | Page |
+| --- | --- | --- | --- |
+| TP-Link Archer / TL-WR (modern encrypted web UI and the legacy `/userRpm` UI) | `tp_link` (aliases `tplink`, `tp-link`, `archer`) | status, devices, DHCP leases, static leases; static-lease writes on the modern UI only | [docs/drivers/tp_link.md](docs/drivers/tp_link.md) |
+| MikroTik RouterOS 7 (REST API) | `mikrotik` (aliases `routeros`, `ros`) | system, interfaces, ARP, DHCP leases, Wi-Fi registrations; static DHCP leases | [docs/drivers/mikrotik.md](docs/drivers/mikrotik.md) |
+| Keenetic / Zyxel Keenetic (NDMS RCI JSON API) | `keenetic` (aliases `zyxel`, `ndms`, `netcraze`) | system, interfaces, hosts, associations, mesh members, DHCP; static DHCP bindings | [docs/drivers/keenetic.md](docs/drivers/keenetic.md) |
+| ASUS routers (ASUSWRT / Asuswrt-Merlin) | `asuswrt` (aliases `asus`, `merlin`) | nvram, uptime, client list, DHCP leases; static DHCP writes follow the web UI's form and are unverified | [docs/drivers/asuswrt.md](docs/drivers/asuswrt.md) |
+| AVM FRITZ!Box (TR-064 SOAP) | `fritzbox` (aliases `fritz`, `avm`) | read-only: device info, LAN hosts, Wi-Fi; no user name default (`--user` is the box's own user) | [docs/drivers/fritzbox.md](docs/drivers/fritzbox.md) |
+
+`router drivers` prints the full capability matrix in detection order (a family's probe runs
+before OpenWrt's, which is the loosest and always last); `router detect` identifies a host
+without logging in. A cross-driver test feeds every family's own pages to every probe, so no
+driver claims another vendor's router.
 
 ### Huawei ONT gateways
 

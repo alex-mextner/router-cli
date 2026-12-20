@@ -60,7 +60,11 @@ def _default_users() -> str:
     by_user: dict[str, list[str]] = {}
     for driver, user in C.DEFAULT_USERS.items():
         by_user.setdefault(user, []).append(drivers.get(driver).vendor or driver)
-    return "; ".join(f"{user} for {', '.join(names)}" for user, names in by_user.items())
+    shown = [f"{user} for {', '.join(names)}" for user, names in by_user.items()]
+    needs_user = [drivers.get(d).vendor or d for d in C.USER_REQUIRED]
+    if needs_user:
+        shown.append(f"none for {', '.join(needs_user)} (pass --user)")
+    return "; ".join(shown)
 
 
 EPILOG = f"""\
@@ -416,7 +420,10 @@ def _choose_driver(args: argparse.Namespace, item: Item) -> str:
 
 
 def _user_for(args: argparse.Namespace, item: Item, name: str) -> str:
-    return C.resolve_user(args, item.stored, name)
+    user = C.resolve_user(args, item.stored, name)
+    if not user and name in C.USER_REQUIRED:
+        raise C.user_required(name, item.endpoint)
+    return user
 
 
 def _open(args: argparse.Namespace, item: Item, name: str) -> Any:
@@ -430,7 +437,11 @@ def _verify_stored(
     args: argparse.Namespace, item: Item, name: str, stored: credentials.Entry
 ) -> None:
     """One login with the stored password; NotLoggedInError when it is not accepted."""
-    user = _user_for(args, item, name)
+    user = C.resolve_user(args, item.stored, name)
+    if not user:  # a family with no default user (FRITZ!Box) and none stored: nothing to try
+        raise NotLoggedInError(
+            what="a stored login without a user name", why="", how="log in again with --user"
+        )
     secret = credentials.password_for(stored.mac, name, user)
     if not secret:
         raise NotLoggedInError(what="a stored login without a password", why="", how="log in again")

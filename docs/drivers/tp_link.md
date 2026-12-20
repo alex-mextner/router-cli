@@ -28,7 +28,8 @@ name, decides.
 ## What it reads
 
 `info` (model, firmware, hardware version and the router's MACs: LAN first, then the radios,
-then WAN — listed in `RouterInfo.macs` for the identity layer, which does not read the field yet), `status` (WAN address / gateway / DNS,
+then WAN — listed in `RouterInfo.macs`; `router login` stores them with the router's login so a
+later address change still finds it), `status` (WAN address / gateway / DNS,
 LAN address; **no uptime**: the modern status page only has the WAN connection's uptime, kept in
 `extra.wan_uptime_s`, and the legacy page's uptime field is undocumented), `devices` (wired and
 Wi-Fi clients, guest network included, band, hostname, lease expiry), `leases`, `reservations`.

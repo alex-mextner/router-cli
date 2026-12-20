@@ -1,8 +1,8 @@
 # router-cli — agent guide
 
-The home router from the command line: Ubee EVW32C cable gateways, OpenWrt, Xiaomi mesh nodes
-and Huawei GPON ONT gateways. Python 3.11+, fully typed (mypy strict), zero third-party
-runtime dependencies.
+The home router from the command line: Ubee EVW32C cable gateways, OpenWrt, Xiaomi mesh nodes,
+Huawei GPON ONT gateways, TP-Link, MikroTik, Keenetic, ASUS and FRITZ!Box routers. Python 3.11+,
+fully typed (mypy strict), zero third-party runtime dependencies.
 
 ## Run it
 
@@ -31,7 +31,12 @@ runtime dependencies.
 | `drivers/openwrt.py` | OpenWrt via rpcd `/ubus` JSON-RPC (session, luci-rpc, iwinfo, uci) |
 | `drivers/miwifi.py` | Xiaomi / Redmi routers and mesh nodes (LuCI JSON API over HTTPS): Wi-Fi clients, node, band, signal, traffic (root node: `xqsystem/device_list`; every node: `wifi_connect_devices`; `merge_clients`); the node's uptime (`status`, `uptime_s`: `uptime_of` on `misystem/status`, behind the admin login); public `topo_graph` (placement / backhaul); read-only. `mesh_health(...) -> MeshReport` (public `init_info` + `topo_graph`, the ARP table and the inventory: per-node model / ROM / mode / root-or-satellite / reachability and ranked findings; what `router mesh` and `router diagnose` call; this file does the I/O, the analysis is `mesh/`) |
 | `drivers/huawei_hg8xxx.py` | Huawei GPON ONT gateways (HG8145X6/V5, HG8245, EG8145): login-page probe (`parse_login_page`: model, lock state, login flow), token + base64 + session-cookie login with a one-attempt guard, `new Thing("a", "b")` data-page parser, status/WAN/LAN/DHCP/Wi-Fi/optics/devices/leases; read-only; pages behind the login NOT verified on an HG8145X6 |
-| `drivers/__init__.py` | driver registry (the order is the detection precedence), aliases, GET-only `detect` (probes share one GET per page) |
+| `drivers/tp_link.py`, `tp_link_crypto.py`, `tp_link_legacy.py` | TP-Link web UIs: the modern encrypted-LuCI flow (RSA password handshake, AES-signed requests; stdlib-only crypto in `tp_link_crypto`) and the legacy `/userRpm` UI (Authorization cookie + path token, JavaScript-array pages in `tp_link_legacy`); status, devices, leases, static leases on the modern UI. Verified against fixtures only; `docs/drivers/tp_link.md` |
+| `drivers/mikrotik.py` | MikroTik RouterOS 7 REST (`/rest`, HTTP Basic on every request): system, interfaces and MACs, ARP, DHCP leases, Wi-Fi registrations (wifi and legacy wireless), static leases. Verified against fixtures only; `docs/drivers/mikrotik.md` |
+| `drivers/keenetic.py` | Keenetic / Zyxel Keenetic NDMS RCI JSON API (challenge-response login: md5 + sha256; ndw4/Argon2-only firmware refused): system, interfaces, hotspot hosts, associations, mesh members, DHCP, static bindings. Verified against fixtures only; `docs/drivers/keenetic.md` |
+| `drivers/asuswrt.py` | ASUSWRT / Asuswrt-Merlin: login flow (legacy `login.cgi` or nonce-based `login_v2.cgi`) read from the login page and sent once, `appGet.cgi` hooks (nvram, uptime, client list), DHCP leases, unverified static-lease writes. Verified against fixtures only; `docs/drivers/asuswrt.md` |
+| `drivers/fritzbox.py` | AVM FRITZ!Box over TR-064 SOAP (port 49000, content-level digest auth) and the public `/jason_boxinfo.xml` (also the probe): device info, LAN hosts, Wi-Fi; read-only. Verified against fixtures only; `docs/drivers/fritzbox.md` |
+| `drivers/__init__.py` | driver registry (the order is the detection precedence: specific probes first, `openwrt` last because its probe is the loosest), aliases (unique across drivers), GET-only `detect` (probes share one GET per page). `tests/test_driver_matrix.py` feeds every family's pages to every probe |
 | `models.py` | normalized dataclasses + MAC/IP helpers; `Status.uptime_s` (seconds since boot, None when the router does not say) and `format_uptime` are the same on every driver |
 | `uptime.py` | pure arithmetic on a router's uptime readings: a boot time per reading, the distinct boots (`boots`), a daily pattern (`daily_time`) — no I/O |
 | `durations.py` | `human_duration`: an elapsed time as `3 h 12 min` (`units=1`: `3 h`) — the one wording in every command's text; `models.format_uptime` is the Ubee's own fixed uptime text |

@@ -329,13 +329,20 @@ def _credentials_row(args: argparse.Namespace, check: Check, name: str) -> bool:
     """The credentials row: is a login stored for the router answering here (by its MAC)?"""
     entry = C.resolve_target(args).entry
     user = C.resolve_user(args, entry, name)
-    stored = bool(entry and credentials.password_for(entry.mac, name, user))
-    fix = "" if stored else "run `router login`"
+    stored = bool(entry and user and credentials.password_for(entry.mac, name, user))
+    if stored:
+        fix = ""
+    elif user:
+        fix = "run `router login`"
+    else:  # a family with no default user (FRITZ!Box): name the box, or every router gets it
+        fix = (
+            f"run `router login --driver {name} --host {C.resolve_target(args).base} --user <name>`"
+        )
     check(
         "router",
         "credentials",
         stored or None,
-        f"{user}: {'stored' if stored else 'none stored'}",
+        f"{user or 'no user'}: {'stored' if stored else 'none stored'}",
         fix,
     )
     return stored

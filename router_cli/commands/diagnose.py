@@ -376,8 +376,8 @@ def _read_stored(facts: Facts, host: str) -> devices.DeviceReport | None:
     if saved is None or not saved.driver:
         return None
     cls = drivers.get(saved.driver)
-    user = saved.username or C.DEFAULT_USERS.get(cls.name, "admin")
-    secret = credentials.password_for(saved.mac, cls.name, user)
+    user = saved.username or C.default_user(cls.name)
+    secret = credentials.password_for(saved.mac, cls.name, user) if user else None
     if not secret:
         return None
     transport = HttpTransport(base, timeout=LOGIN_TIMEOUT_S)

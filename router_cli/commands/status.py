@@ -17,7 +17,7 @@ SUMMARY = "model, firmware, uptime, WAN, DOCSIS or optical link summary"
 
 EPILOG = """\
 --json prints the same on every driver: router {driver, host, model, vendor, firmware,
-hardware, serial}, uptime_s (whole seconds since the router booted, null when it does not
+hardware, serial, macs}, uptime_s (whole seconds since the router booted, null when it does not
 say), uptime_text, wan, docsis, lan_ip and extra (what only some routers have: a Huawei ONT's
 optical link and WAN connections under extra.optical and extra.wan_connections, plus
 extra.unavailable naming any section its pages would not give). `router uptime` adds the
@@ -83,6 +83,10 @@ def _print_status(driver_name: str, status: Status) -> None:
     print(f"router     {r.vendor} {r.model}".rstrip() + f"  ({driver_name} @ {r.host})")
     if r.firmware:
         print(f"firmware   {r.firmware}" + (f"  (hardware {r.hardware})" if r.hardware else ""))
+    if r.macs:
+        # the router's own MACs, LAN/bridge first: what `router login` and the address cache
+        # recognise it by, wherever its address moves
+        print(f"mac        {', '.join(r.macs)}")
     if status.uptime_text:
         since = _since(status.uptime_s) if status.uptime_s is not None else ""
         print(f"uptime     {status.uptime_text}{since}")
