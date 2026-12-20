@@ -10,6 +10,7 @@ taken afterwards, however late.
 
 from __future__ import annotations
 
+import argparse
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -84,7 +85,7 @@ def _print_history(readings: int, days: float, recent: list[Boot], daily: str | 
 
 def run(argv: list[str]) -> int:
     p = C.parser(NAME, SUMMARY, epilog=EPILOG)
-    C.add_router_args(p)
+    C.add_router_args(p, positional=True, all_=True)
     p.add_argument("--days", type=float, default=7.0, help="how far back the readings go (7)")
     p.add_argument(
         "--record",
@@ -92,6 +93,10 @@ def run(argv: list[str]) -> int:
         help="keep this reading in the inventory (as `router inventory update` does per poll)",
     )
     args = p.parse_args(argv)
+    return C.for_each_router(args, _one) if args.all else _one(args)
+
+
+def _one(args: argparse.Namespace) -> int:
     days = _days(args.days)
     driver = C.open_driver(args)
     seconds = driver.uptime_s()

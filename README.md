@@ -18,7 +18,7 @@ router scan --all-online                         # which devices run a web UI, a
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alex-mextner/router-cli/main/install.sh | bash
-router login        # asks for the admin password, checks it, stores it (0600)
+router login        # finds the routers on the LAN, asks each admin password, checks it, stores it (0600)
 router doctor       # what works, what does not, and how to fix it
 ```
 
@@ -43,10 +43,10 @@ In this order, when the router or the mesh behind an address is new. Nothing her
 router; a login is sent once and never retried.
 
 ```bash
+router login --list                   # every router found: name, MAC, address, driver, login state (sends no login)
+router login                          # logs into each in turn (a Xiaomi mesh: one password, offered for every node)
+router login 192.168.0.1 --user root  # or one router: an IP, a MAC, a name, a driver, a model
 router detect --host 192.168.0.1      # GET only: which router and driver answer (no login)
-router login --driver huawei_hg8xxx --host 192.168.0.1 --user root
-router login --driver miwifi --host 192.168.0.20 --user admin --no-default
-router login --driver miwifi --host 192.168.0.13 --user admin --no-default   # once it is back
 router doctor                         # every row fine? each ✗ comes with its fix
 router discover                       # sweep the LAN: records the new gateway and the mesh nodes
 router inventory update               # the first poll of the new router
@@ -60,8 +60,8 @@ router watch --for 10m                # probe gateway, internet, DNS, link; summ
 stdin). The Huawei password is the web page's one, usually on the ONT's label. The ONT **locks
 its login after 3 bad attempts**: router-cli sends the password once and refuses to spend the
 last spare attempt. A Huawei login **ends every other session of that account**, so a browser
-on its admin pages is logged out. A Xiaomi login is stored per node address: run it for every
-node, the root too.
+on its admin pages is logged out. A Xiaomi login is stored per node (by its MAC): the root
+too, and `router login` offers the password you typed for the other nodes.
 
 Then the timers from `contrib/systemd`: the hourly poll is what records the router's uptime
 for `router uptime`. The units run `~/.local/bin/router`, so deploy this build there first
@@ -311,10 +311,11 @@ public. The public answers stay the fallback: a node without a stored login keep
 note in the report names the command that stores one:
 
 ```bash
-router login --driver miwifi --host 192.168.0.20 --no-default    # once per node; admin password
+router login xiaomi                                # every Xiaomi node found; the password offered for all
+router login --driver miwifi --host 192.168.0.20 --no-default    # or one node by address
 ```
 
-(The mesh shares one admin password, but a login is stored per node address and `router mesh`
+(The mesh shares one admin password, but a login is stored per node MAC and `router mesh`
 only uses the one stored for that very node: run it for every node, the root too.)
 `--no-login` never opens a session. `uptime`, `netmode`, `lan_ip` and `dhcp_server` of a node are `null` without
 one. Only `misystem/status` (uptime, LAN MAC) was captured from real firmware; the other three
@@ -464,36 +465,77 @@ and whether outages recur at one time of day; it reads no device. Neither change
 the network. See [docs/diagnose.md](docs/diagnose.md) for the flags, privileges, JSON schema
 and the catalogue of findings.
 
-## Credentials
+## Credentials, routers and addresses
 
-`router login` looks at the router first (GET only), asks for the password (getpass — never
-argv or the environment), verifies it by logging in once, and writes
-`~/.config/router-cli/credentials.json`:
+A router is its **MAC address**, not its IP. `router login` finds the routers on the LAN,
+asks for each admin password (getpass — never argv or the environment), verifies it by
+logging in once, and writes `~/.config/router-cli/credentials.json` keyed by MAC:
 
 ```json
-{"routers": {"192.168.0.1": {"driver": "ubee_evw32c", "username": "admin", "password": "..."}},
- "default": "192.168.0.1"}
+{"version": 2,
+ "routers": {"02:00:00:00:00:01": {"name": "gateway", "macs": ["02:00:00:00:00:01"],
+                                   "driver": "ubee_evw32c", "username": "admin",
+                                   "password": "..."}},
+ "default": "02:00:00:00:00:01"}
 ```
 
-The directory is 0700, the file 0600, and `router` refuses to read the file if it ever becomes
-group- or world-readable. `default` picks the router when `--host` is omitted. You may write
-the file by hand. `router login --store keyring` puts the password in the OS keyring instead
-(Secret Service via `secret-tool`, the macOS keychain, or Windows Credential Manager); a
-password in the file always wins. `router logout` forgets the stored credentials; it sends
-nothing to the router.
+`macs` lists every MAC the router reports (LAN/bridge first, then its radios); any of them
+names it (a device cannot take another stored router's MAC over by reporting it). The file holds **no address**: where the router is now is found again by its MAC
+(next section). The directory is 0700, the file 0600, and `router` refuses to read the file if
+it ever becomes group- or world-readable. `default` (a MAC or a name; unset: the only stored
+router, else the gateway's) picks the router when none is named. You may write the file by
+hand. `router login --store keyring` puts the password in the OS keyring instead (Secret
+Service via `secret-tool`, the macOS keychain, or Windows Credential Manager); a password in
+the file always wins. `router forget <router>` forgets a stored login; it sends nothing to the
+router. What a login learns (MACs, brand, model, the `--name` you gave) goes into the
+inventory, so `router inventory list` shows it.
+
+**An old IP-keyed file is migrated once.** The first read looks at each address with ARP/ICMP
+and the GET-only driver probes: an entry whose driver still recognises its device is moved to
+that device's MAC; an entry whose address now answers as another vendor (the Ubee that became
+a Huawei ONT) is kept as `stale` with the reason, **never sent to the new box**, reported once,
+and removed with `router forget <old address>`; an address that does not answer is kept as
+`pending` and retried at the next use. Nothing is deleted and no password is lost: the old file
+is copied to `credentials.json.v1.bak` (0600) first.
+
+A login needs a MAC: the one ARP shows for the router's address (Linux's neighbour table). A
+router that shows none (behind another router, through a tunnel, on macOS / Windows, where
+router-cli cannot read it) cannot be logged into, and `router login` says so before it asks.
+The only stored router is the default unless it is an access point / mesh node.
+
+### Which router, and where it is now
+
+Every command that talks to a router takes one **selector**, positional (where the command has
+no other positional) or `--router`: an IPv4 address, a MAC (any of the router's, any case or
+separator), a name (exact, then a unique prefix or part), a driver name or alias, or a model.
+More than one match is an error that lists them (name, MAC, address, driver) and exits 2; it
+never guesses. Without a selector: `--host` / `ROUTER_CLI_HOST` (a raw address, which also
+teaches router-cli the MAC answering there), the stored default, the gateway. `status`,
+`devices`, `uptime` and `doctor` take `--all` (one section per stored router; `--json`: one
+object with a result or an error per router); `mesh` always reads every node.
+
+The address comes from a **disposable cache**, `~/.cache/router-cli/addresses.json`
+(`ROUTER_CLI_CACHE_DIR`): `{mac: {ip, seen_at, via}}`. Each lookup verifies it against the LAN
+and stops at the first verified hit: the cached address (one ARP/ICMP probe: the MAC answering
+there must be the router's), the kernel neighbour table, the inventory's address history, a
+sweep of the subnet (accepting only replies carrying a known MAC), a full `router discover`.
+When the address changed it says so (`router: xiaomi-main moved 192.168.0.103 -> 192.168.0.110`);
+when nothing is found it lists the steps that ran. Deleting the cache breaks nothing, and a
+cached address never overrides a MAC mismatch: another device at that address is not the router.
 
 Drivers log in by themselves when there is no session, and log out again when the command
 ends (see "It closes the door behind itself" above; `--keep-session` keeps it open). On the
 Ubee the admin session is global, so while anything else is logged in, reads work without
 any stored credentials — and router-cli leaves that other session alone.
 
-`credentials.json` keeps ONE entry per host: driver, user and password. When the device
-behind an address changes — a gateway swap, say a Ubee replaced by an ISP's Huawei ONT — the
-entry still describes the old device. `router` never uses an entry's user or password for a
-different driver, and `router doctor` says so with the fix (`router login --driver <new
-driver> --host <host> --user <user>`), instead of failing with the old driver's HTTP 403 —
-so does any other command that fails with the old driver (`router status`, `router uptime`,
-...): it ends in the same diagnosis, with the same fix, and the 403 as its cause.
+A stored login belongs to ONE driver family. When the driver a MAC's entry names is not the
+one whose GET-only probe recognises the host (a hand edit, a firmware swap), `router` never
+uses the entry's user or password with another driver, and `router doctor` says so with the
+fix (`router login --driver <new driver> --host <host> --user <user>`), instead of failing with
+the old driver's HTTP 403 — so does any other command that fails with it (`router status`,
+`router uptime`, ...): it ends in the same diagnosis, with the same fix, and the 403 as its
+cause. `router login` says where the host and the driver it uses came from, and a driver
+saved for the router that the probe contradicts is reported and not used.
 
 Routers with exotic logins (captchas, JavaScript-computed tokens) could be supported by
 capturing the session with a real browser (e.g. `agent-browser` or Chrome) — that would be the
@@ -541,13 +583,13 @@ router settings show optical
 ```
 
 `router login` looks before it asks: with GET requests only it checks which router answers
-(a driver saved for the address does not outvote it; a `--driver` the host does not answer to
+(a driver stored for the router does not outvote it; a `--driver` the host does not answer to
 is refused), and, on a Huawei, what the login page says about its own state — a locked or
 nearly locked login, or a login flow router-cli cannot speak, is reported **before** the
 password prompt, so nobody types a password that would not be sent. The password is hidden
-(or one line of stdin with `--password-stdin`); a terminal that cannot hide it is an error. It
-logs in once, stores the entry only if that worked (a rejected password stores nothing and is
-not retried), says which saved login it replaced, and logs out again.
+(or one line of stdin with `--password-stdin`, for exactly one router); a terminal that cannot
+hide it is an error. It logs in once, stores the entry only if that worked (a rejected password
+stores nothing and is not retried), and logs out again.
 
 Read-only: nothing here writes (`reserve`, `reboot`, ... answer "unsupported", exit 6). Things to
 know before you run it against a box you depend on:

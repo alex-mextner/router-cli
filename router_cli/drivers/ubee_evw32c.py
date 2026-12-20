@@ -1094,7 +1094,7 @@ class UbeeEVW32C(BaseDriver):
                 )
             ],
             destructive=True,
-            notes=["run `router login` again afterwards so the stored password matches"],
+            notes=["run `router login --refresh` afterwards so the stored password matches"],
         )
 
     def plan_reboot(self) -> WritePlan:

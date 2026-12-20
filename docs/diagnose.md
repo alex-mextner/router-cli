@@ -77,18 +77,22 @@ check shows `skipped`).
 | each Xiaomi node (via `mesh_health(login=True)`, a password stored for exactly that node) | mode (router / access point), uptime | `mesh.*` findings, `device.readout`, a node's reboot against the link drops |
 
 Safeguards: one login per device, read-only pages, logged out again; the stored driver's
-GET-only detection must recognise the device first — a credential stored for another box (the
-old Ubee after the ISP swapped in a Huawei) is **never tried** and is reported as a degraded
+GET-only detection must recognise the device first — a credential stored for another box is
+**never tried** (the login of the router with the MAC answering at that address is the only one
+looked up; an old IP-keyed entry for the Ubee the ISP swapped for a Huawei is `stale` and never
+used) and is reported as a degraded
 `device-login` check; a refused login is one attempt, never repeated in the same run (the
 Huawei locks after 3 bad attempts). A Huawei login ends other sessions of the same account
 (an open browser tab on its admin pages is logged out) — use `--no-login` to avoid that.
 
-**To enable the authenticated checks** run, once per device, `router login` (it prompts for the
-password; `--no-default` keeps your default router unchanged):
+**To enable the authenticated checks** run `router login`: it finds every router on the LAN,
+prompts for each password and stores the login under the router's MAC (`--no-default` keeps
+your default router unchanged; see [routers.md](routers.md)):
 
 ```
-router login --driver huawei_hg8xxx --host 192.168.0.1 --user root   # the ONT (the gateway)
-router login --driver miwifi --host 192.168.0.20 --user admin --no-default        # each Xiaomi node
+router login                                                          # every router found
+router login --driver huawei_hg8xxx --host 192.168.0.1 --user root   # or just the ONT
+router login xiaomi                                                   # or every Xiaomi node
 ```
 
 ### The report

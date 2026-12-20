@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fakelan import FakeLan
 from helpers import UbeeFake, UbusFake, creds, ubee_page
 from huawei_fakes import BASE, HuaweiFake, fixture, login_page
 
@@ -732,41 +733,35 @@ def test_inventory_update_polls_a_huawei_gateway(
     assert cli_gateway.logins == 1 and cli_gateway.logouts == 1  # one login served the poll
 
 
-def test_router_login_stores_the_credentials_per_host_and_closes_its_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_router_login_stores_the_credentials_per_mac_and_closes_its_session(
+    fakelan: FakeLan, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import io
 
-    from router_cli.commands import login
-
-    monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path / "cfg"))
-    credentials.store("192.168.0.1", "ubee_evw32c", "admin", "old-ubee-password")  # the old box
+    mac = "02:00:00:00:01:01"
     fake = HuaweiFake()
-    monkeypatch.setattr(login, "HttpTransport", lambda base, timeout: fake)
-    monkeypatch.setattr(_common, "HttpTransport", lambda base, timeout: fake)
+    fakelan.add("192.168.0.1", mac, fake)
+    credentials.store("02:00:00:00:77:77", "ubee_evw32c", "admin", "old-ubee-password")  # old box
     monkeypatch.setattr("sys.stdin", io.StringIO("wrong\n"))
     argv = ["login", "--host", "192.168.0.1", "--driver", "huawei", "--password-stdin", "--json"]
     assert cli.main(argv) == 8  # not logged in
     capsys.readouterr()
     assert fake.logins == 1 and fake.logouts == 0
-    saved = credentials.entry("192.168.0.1")
-    assert saved is not None and saved.driver == "ubee_evw32c"  # a failed login replaces nothing
+    assert credentials.entry(mac) is None  # a failed login stores nothing
+    old = credentials.entry("02:00:00:00:77:77")
+    assert old is not None and old.driver == "ubee_evw32c"  # and replaces nothing
     monkeypatch.setattr("sys.stdin", io.StringIO("secret\n"))
     assert cli.main(argv) == 0
     data = json.loads(capsys.readouterr().out)
     assert (data["driver"], data["user"], data["verified"]) == ("huawei_hg8xxx", "root", True)
-    saved = credentials.entry("192.168.0.1")
+    saved = credentials.entry(mac)
     assert saved is not None and (saved.driver, saved.username) == ("huawei_hg8xxx", "root")
     assert saved.password == "secret"
     assert fake.logins == 2 and fake.logouts == 1  # the login that checked it was closed again
 
 
-def test_detect_names_the_vendor(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from router_cli.commands import detect
-
-    monkeypatch.setattr(detect, "HttpTransport", lambda base, timeout: HuaweiFake())
+def test_detect_names_the_vendor(fakelan: FakeLan, capsys: pytest.CaptureFixture[str]) -> None:
+    fakelan.add("192.168.0.1", "02:00:00:00:01:01", HuaweiFake())
     assert cli.main(["detect", "--host", "192.168.0.1", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert (data["driver"], data["model"], data["vendor"]) == (
@@ -783,4 +778,4 @@ def test_detect_names_the_vendor(
 def test_the_default_user_is_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path / "cfg"))
     args = argparse.Namespace(user=None)
-    assert _common.resolve_user(args, "http://192.168.0.1", "huawei_hg8xxx") == "root"
+    assert _common.resolve_user(args, None, "huawei_hg8xxx") == "root"

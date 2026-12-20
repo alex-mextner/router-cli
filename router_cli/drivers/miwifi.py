@@ -102,6 +102,7 @@ import random
 import re
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -547,7 +548,7 @@ class MiWiFi(BaseDriver):
             return None
 
     # ── reads ────────────────────────────────────────────────────────────────
-    def info(self) -> RouterInfo:
+    def _router_info(self, lan_mac: str | None) -> RouterInfo:
         data = self.init_info()
         return RouterInfo(
             driver=self.name,
@@ -556,7 +557,16 @@ class MiWiFi(BaseDriver):
             vendor="Xiaomi",
             firmware=str(data.get("romversion") or ""),
             hardware=str(data.get("hardware") or ""),
+            macs=[lan_mac] if lan_mac else [],
         )
+
+    def info(self) -> RouterInfo:
+        """The public answer (model, ROM) and, when the admin session works, the node's LAN
+        MAC (``misystem/status``): the identity ``router login`` stores the login under."""
+        lan_mac = None
+        with contextlib.suppress(RouterCliError):
+            lan_mac = self_mac_of(self.api("misystem/status"))
+        return self._router_info(lan_mac)
 
     def uptime_s(self) -> int | None:
         return uptime_of(self.api("misystem/status"))
@@ -566,7 +576,7 @@ class MiWiFi(BaseDriver):
         raw = self.api("misystem/status")
         uptime = uptime_of(raw)
         return Status(
-            router=self.info(),
+            router=self._router_info(self_mac_of(raw)),
             uptime_s=uptime,
             uptime_text=format_uptime(uptime) if uptime is not None else None,
             extra={"lan_mac": self_mac_of(raw)},
@@ -668,19 +678,37 @@ def _init_info_url(host: str) -> str:
     return f"http://{host}{INIT_INFO}"
 
 
-def _stored_credentials(host: str) -> tuple[str, str] | None:
-    """The password stored for exactly this host as a Xiaomi login. A mesh shares one admin
-    password, but a password stored for another node is never tried here."""
-    from .. import credentials
+def _on_stored_endpoint(entry: Any, base_url: str, host: str) -> bool:
+    """Whether ``base_url`` (what the node's transport really talks to, after any redirect) is
+    the scheme and port the stored login succeeded on: a password is only sent where it works,
+    never to another service on the box or over a weaker scheme."""
+    parts = urllib.parse.urlsplit(base_url)
+    if parts.hostname != host:  # a redirect to another box is not the node whose login this is
+        return False
+    scheme = parts.scheme or "http"
+    default = 443 if scheme == "https" else 80
+    return (scheme, parts.port or default) == (
+        entry.scheme or "http",
+        entry.port or (443 if entry.scheme == "https" else 80),
+    )
+
+
+def _stored_credentials(host: str, transport: Transport) -> tuple[str, str] | None:
+    """The password stored for the router answering at exactly this host (its MAC) as a Xiaomi
+    login. A mesh shares one admin password, but a password stored for another node is never
+    tried here."""
+    from .. import credentials, routers
 
     try:
-        entry = credentials.entry(host)
+        entry = routers.entry_for_host(host)
     except RouterCliError:
         return None
     if entry is None or (entry.driver and entry.driver != "miwifi"):
         return None
+    if not _on_stored_endpoint(entry, transport.base_url, host):
+        return None
     user = entry.username or "admin"
-    secret = credentials.password_for(host, "miwifi", user)
+    secret = credentials.password_for(entry.mac, "miwifi", user)
     return (user, secret) if secret else None
 
 
@@ -718,7 +746,7 @@ def _probe(host: str, make: TransportFactory, timeout: float, login: bool) -> No
 
 
 def _session(out: NodeProbe, transport: Transport, raw: dict[str, Any], host: str) -> None:
-    creds = _stored_credentials(host)
+    creds = _stored_credentials(host, transport)
     if creds is None:
         out.admin_state = "skipped"
         return

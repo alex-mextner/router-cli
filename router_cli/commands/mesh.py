@@ -173,6 +173,12 @@ def run(argv: list[str]) -> int:
         action="store_true",
         help="stay anonymous: ask only the public answers, never open an admin session",
     )
+    p.add_argument(
+        "--all",
+        action="store_true",
+        help="every node: this is what it does without it (the inventory's Xiaomi nodes, every "
+        "stored Xiaomi login and each --node), accepted like --all on the other commands",
+    )
     p.add_argument("--json", action="store_true", help="machine-readable JSON output")
     args = p.parse_args(argv)
     if args.timeout <= 0:

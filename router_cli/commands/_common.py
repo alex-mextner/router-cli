@@ -7,6 +7,9 @@ and the one path by which a write plan is shown, confirmed and sent.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
+import io
 import json
 import os
 import sys
@@ -14,11 +17,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from .. import credentials, drivers
-from .._errors import ConfirmationRequired, RouterCliError, RouterError, UsageError
-from ..config import default_gateway
+from .. import credentials, drivers, routers
+from .._errors import (
+    ConfirmationRequired,
+    NetworkError,
+    RouterCliError,
+    RouterError,
+    UsageError,
+)
 from ..drivers.base import BaseDriver, WritePlan, execute
-from ..http import HttpTransport, normalize_base, render_requests
+from ..http import HttpTransport, Transport, render_requests
+from ..lan import world as _world
 from ..models import to_json
 
 DEFAULT_USERS = {
@@ -49,14 +58,48 @@ def parser(prog: str, summary: str, epilog: str | None = None) -> argparse.Argum
     )
 
 
-def add_router_args(p: argparse.ArgumentParser) -> None:
+def add_router_args(
+    p: argparse.ArgumentParser, *, positional: bool = False, all_: bool = False
+) -> None:
+    """The options every router-addressed command takes. ``positional``: the router selector
+    may also be the first argument (only for a command with no other positional);
+    ``all_``: the command can run on every stored router (``--all``)."""
     g = p.add_argument_group("router selection")
-    g.add_argument("--host", help="router address (default: saved profile, then default gateway)")
+    if positional:
+        g.add_argument(
+            "selector",
+            nargs="?",
+            metavar="ROUTER",
+            help=f"which router: {routers.HELP} (default: the stored default, then the gateway)",
+        )
+    g.add_argument(
+        "--router",
+        "-r",
+        metavar="ROUTER",
+        help=f"which router: {routers.HELP}"
+        + ("" if positional else " (default: the stored default, then the gateway)"),
+    )
+    g.add_argument(
+        "--host",
+        help="a raw router address, instead of a router (default: saved default, then gateway); "
+        "it also teaches router-cli which MAC answers there",
+    )
     g.add_argument("--driver", help="driver name (default: saved profile, then auto-detect)")
     g.add_argument("--user", help="admin user (default: saved profile, then the driver's default)")
     g.add_argument("--timeout", type=float, default=8.0, help="HTTP timeout in seconds (default 8)")
+    if all_:
+        add_all_arg(g)
     add_session_arg(g)
     p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+
+
+def add_all_arg(g: argparse._ActionsContainer) -> None:
+    g.add_argument(
+        "--all",
+        action="store_true",
+        help="run on every router with a stored login (one section per router; --json: one "
+        "object with a result or an error per router); exit code: the first failure's",
+    )
 
 
 def add_session_arg(g: argparse._ActionsContainer) -> None:
@@ -135,38 +178,51 @@ def add_write_args(p: argparse.ArgumentParser) -> None:
     )
 
 
-def resolve_host(args: argparse.Namespace) -> str:
-    host = (
-        getattr(args, "host", None)
-        or os.environ.get("ROUTER_CLI_HOST")
-        or credentials.default_host()
-        or default_gateway()
-    )
-    if not host:
+def selector_of(args: argparse.Namespace) -> str | None:
+    """The router selector the user gave: the positional one or ``--router``."""
+    positional = getattr(args, "selector", None)
+    flagged = getattr(args, "router", None)
+    if positional and flagged and positional != flagged:
         raise UsageError(
-            what="no router address",
-            why="no --host, no ROUTER_CLI_HOST, no default in credentials.json, no gateway",
-            how="pass --host 192.168.0.1 (and run `router login` to remember it)",
+            what=f"two router selectors: {positional!r} and --router {flagged!r}",
+            why="a command talks to one router (use --all for every one)",
+            how="give only one",
         )
-    return normalize_base(host)
+    return positional or flagged or None
 
 
-def configured_driver(args: argparse.Namespace, base_url: str) -> tuple[str, str] | None:
-    """(driver, where it was set) from ``--driver``, ``ROUTER_CLI_DRIVER`` or the entry saved
-    for this host in credentials.json; None when nothing names one."""
+def resolve_target(args: argparse.Namespace) -> routers.Target:
+    """Which router this command talks to and where it is now (``--host`` / ROUTER_CLI_HOST,
+    else a selector, else the stored default, else the gateway). Resolved once per command;
+    says so on stderr when the router moved to another address."""
+    found: routers.Target | None = getattr(args, "_target", None)
+    if found is None:
+        found = routers.resolve(getattr(args, "host", None), selector_of(args))
+        args._target = found
+    return found
+
+
+def resolve_host(args: argparse.Namespace) -> str:
+    return resolve_target(args).base
+
+
+def configured_driver(
+    args: argparse.Namespace, saved: credentials.Entry | None
+) -> tuple[str, str] | None:
+    """(driver, where it was set) from ``--driver``, ``ROUTER_CLI_DRIVER`` or the login stored
+    for this router in credentials.json; None when nothing names one."""
     explicit = getattr(args, "driver", None)
     if explicit:
         return drivers.get(explicit).name, "--driver"
     from_env = os.environ.get("ROUTER_CLI_DRIVER")
     if from_env:
         return drivers.get(from_env).name, "ROUTER_CLI_DRIVER"
-    saved = credentials.entry(base_url)
     if saved and saved.driver:
         return drivers.get(saved.driver).name, "credentials.json"
     return None
 
 
-def detect_driver(base_url: str, transport: HttpTransport) -> str:
+def detect_driver(base_url: str, transport: Transport) -> str:
     """The driver whose GET-only probe recognises the host (nothing configured names one)."""
     found = drivers.detect(transport)
     if found is None:
@@ -178,10 +234,9 @@ def detect_driver(base_url: str, transport: HttpTransport) -> str:
     return found[0]
 
 
-def resolve_user(args: argparse.Namespace, base_url: str, driver: str) -> str:
-    saved = credentials.entry(base_url)
+def resolve_user(args: argparse.Namespace, saved: credentials.Entry | None, driver: str) -> str:
     if saved and not credentials.entry_is_for(saved, driver):
-        saved = None  # saved for the device that used to be at this address
+        saved = None  # saved for another driver family
     return (
         getattr(args, "user", None)
         or os.environ.get("ROUTER_CLI_USER")
@@ -191,18 +246,95 @@ def resolve_user(args: argparse.Namespace, base_url: str, driver: str) -> str:
 
 
 def open_driver(args: argparse.Namespace) -> BaseDriver:
-    base = resolve_host(args)
-    transport = HttpTransport(base, timeout=float(getattr(args, "timeout", 8.0) or 8.0))
-    configured = configured_driver(args, base)
-    name = configured[0] if configured else detect_driver(base, transport)
+    target = resolve_target(args)
+    configured = configured_driver(args, target.entry)
+    try:
+        transport = _world.WORLD.transport(target.base, float(getattr(args, "timeout", 8.0) or 8.0))
+        name = configured[0] if configured else detect_driver(target.base, transport)
+    except NetworkError as exc:
+        if target.pinned:
+            raise _pinned_refusal(target.base, exc) from exc
+        raise
+    if target.pinned:
+        _guard_first_contact(transport, target.base)
     cls = drivers.get(name)
-    user = resolve_user(args, base, name)
+    user = resolve_user(args, target.entry, name)
+    mac = target.entry.mac if target.entry else ""
 
     def creds() -> tuple[str, str] | None:
-        secret = credentials.password_for(base, name, user)
+        secret = credentials.password_for(mac, name, user) if mac else None
         return (user, secret) if secret else None
 
     return track(cls(transport, creds), args, configured)
+
+
+# ── every stored router ──────────────────────────────────────────────────────
+def _run_for(
+    entry: credentials.Entry, args: argparse.Namespace, run_one: Callable[[argparse.Namespace], int]
+) -> tuple[dict[str, Any], str]:
+    """Run the command for one stored router: (its result row, what it printed)."""
+    one = copy.copy(args)
+    one.all, one.selector, one.router, one.host, one._target = False, None, entry.mac, None, None
+    row: dict[str, Any] = {"name": entry.name or entry.mac, "mac": entry.mac}
+    buffer = io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stdout(buffer):
+            code = run_one(one)
+    except RouterCliError as raised:
+        exc = explain_failure(raised) or raised  # before end_sessions() forgets the driver
+        code = exc.exit_code
+        row["error"] = {"what": exc.what, "why": exc.why, "how": exc.how}
+    finally:
+        end_sessions()
+    target = getattr(one, "_target", None)
+    row.update(ip=target.ip if target else None, driver=entry.driver, exit_code=code)
+    return row, buffer.getvalue()
+
+
+def _print_section(row: dict[str, Any], text: str) -> None:
+    print(f"== {row['name']} ({row['ip'] or 'not found'}, {row['driver']}) ==")
+    if text:
+        print(text.rstrip("\n"))
+    err = row.get("error")
+    if err:
+        print(f"router: {err['what']}" + (f" ({err['why']})" if err["why"] else ""))
+        if err["how"]:
+            print(f"  fix:  {err['how']}")
+    print()
+
+
+def for_each_router(args: argparse.Namespace, run_one: Callable[[argparse.Namespace], int]) -> int:
+    """``--all``: run ``run_one`` once per stored router. Text output is one section per
+    router; ``--json`` is ``{"routers": [{"name", "mac", "ip", "driver", "exit_code",
+    "result" | "error"}]}``. A router that fails does not stop the others; the exit code is
+    the first failure's."""
+    if selector_of(args) or getattr(args, "host", None) or os.environ.get("ROUTER_CLI_HOST"):
+        raise UsageError(
+            what="--all together with a router selector or --host",
+            why="--all means every stored router",
+            how="drop one of them",
+        )
+    found = routers.stored()
+    if not found:
+        raise UsageError(
+            what="--all: no router has a stored login",
+            why="credentials.json holds none",
+            how="run `router login` (it logs into every router it finds)",
+        )
+    as_json = bool(getattr(args, "json", False))
+    results: list[dict[str, Any]] = []
+    for entry in found:
+        row, text = _run_for(entry, args, run_one)
+        results.append(row)
+        if as_json and text.strip():
+            with contextlib.suppress(ValueError):
+                row["result"] = json.loads(text)
+        elif not as_json:
+            _print_section(row, text)
+    if as_json:
+        emit_json({"routers": results})
+    return next((r["exit_code"] for r in results if r["exit_code"]), 0)
 
 
 # ── a named driver that is not what answers ──────────────────────────────────
@@ -240,7 +372,7 @@ def judge_driver(
         return DriverVerdict(name, True, f"{name} (detected {model})", "")
     label = f"{drivers.get(name).vendor} {model}".strip()
     wrong, source = configured
-    set_by = {"credentials.json": "saved for this host in credentials.json"}.get(
+    set_by = {"credentials.json": "stored for this router in credentials.json"}.get(
         source, f"set by {source}"
     )
     detail = f"{wrong} is {set_by}, but {host} is a {label} (driver {name})" + (
@@ -250,8 +382,8 @@ def judge_driver(
     if source == "credentials.json":
         user = DEFAULT_USERS.get(name, "admin")
         fix = (
-            f"run `router login --driver {name} --host {host} --user {user}` (credentials.json "
-            f"holds one entry per host and this one is for the previous device); {detect}"
+            f"run `router login --driver {name} --host {host} --user {user}` (the login "
+            f"stored for this router names {wrong}); {detect}"
         )
     elif source == "--driver":
         fix = f"drop --driver to auto-detect, or use --driver {name}; {detect}"
@@ -292,6 +424,44 @@ def explain_failure(error: RouterCliError) -> RouterCliError | None:
             how=verdict.fix,
         )
     return None
+
+
+def _guard_first_contact(transport: Any, base: str) -> None:
+    """A transport builds no connection until its first request, so the refusal for a pinned
+    https endpoint that never answers is raised from the first request: a failure BEFORE any
+    answer is "that endpoint is down" (and nothing is retried over http); one after an answer is
+    an ordinary failure and keeps its own message."""
+    answered = False
+
+    def guarded(call: Callable[..., str]) -> Callable[..., str]:
+        def run(*args: Any, **kwargs: Any) -> str:
+            nonlocal answered
+            try:
+                reply = call(*args, **kwargs)
+            except NetworkError as exc:
+                if answered:
+                    raise
+                raise _pinned_refusal(base, exc) from exc
+            answered = True
+            return reply
+
+        return run
+
+    for name in ("get", "send"):
+        setattr(transport, name, guarded(getattr(transport, name)))
+
+
+def _pinned_refusal(where: str, error: NetworkError) -> NetworkError:
+    """A router whose stored login pinned https that does not answer there: say so, and that
+    nothing was tried over plain http (its password would travel in the clear)."""
+    return NetworkError(
+        what=f"{where} did not answer",
+        why=f"{error.why or error.what}. The login stored for this router was made over "
+        "https, so router-cli does not fall back to plain http: its password would go in "
+        "the clear",
+        how="check the router is on and its https port; to use another endpoint log in again: "
+        "`router login <router> --host http://<ip>[:port] --refresh` (an explicit choice)",
+    )
 
 
 # ── output ───────────────────────────────────────────────────────────────────

@@ -6,16 +6,18 @@ send anything but GETs to the gateway."""
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fakelan import FakeLan
 from huawei_fakes import HuaweiFake
 
 from router_cli import cli, credentials
-from router_cli.commands import _common, doctor
+from router_cli.commands import doctor
 from router_cli.commands._common import judge_driver
 from router_cli.inventory import Inventory, Sighting, from_epoch
 from router_cli.lan.sweep import Neighbor
@@ -83,24 +85,16 @@ class Lan(SimpleNamespace):
 
 
 @pytest.fixture
-def lan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lan:
-    monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("ROUTER_CLI_DB", str(tmp_path / "inv.sqlite3"))
-    monkeypatch.delenv("ROUTER_CLI_DRIVER", raising=False)
+def lan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan) -> Lan:
     fake = HuaweiFake()
-
-    def transport(base: str, timeout: float = 8.0, **_: Any) -> HuaweiFake:
-        return fake
-
-    monkeypatch.setattr(doctor, "HttpTransport", transport)
-    monkeypatch.setattr(_common, "HttpTransport", transport)
+    fakelan.add(GATEWAY, NEW_HUAWEI, fake)
     monkeypatch.setattr(doctor, "default_gateway", lambda: GATEWAY)
     monkeypatch.setattr(
         doctor.sweep,
         "neighbors",
         lambda iface=None: {GATEWAY: Neighbor(GATEWAY, NEW_HUAWEI, "REACHABLE")},
     )
-    return Lan(fake=fake, config=tmp_path / "cfg", db=tmp_path / "inv.sqlite3")
+    return Lan(fake=fake, config=credentials.path().parent, db=Path(os.environ["ROUTER_CLI_DB"]))
 
 
 def run_doctor(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, dict[str, Any]]:
@@ -124,7 +118,7 @@ def remember_the_old_ubee(lan: Lan, at: str = "2026-10-07T19:21:13+00:00") -> No
 def test_the_owners_case_a_ubee_entry_a_huawei_box_a_swapped_gateway(
     lan: Lan, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    credentials.store(GATEWAY, "ubee_evw32c", "admin", "old-ubee-password")
+    credentials.store(NEW_HUAWEI, "ubee_evw32c", "admin", "old-ubee-password")
     remember_the_old_ubee(lan)
     code, data = run_doctor(capsys)
     driver = row(data, "driver")
@@ -150,7 +144,7 @@ def test_the_owners_case_a_ubee_entry_a_huawei_box_a_swapped_gateway(
 def test_the_plain_text_report_names_the_problem_and_the_fix(
     lan: Lan, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    credentials.store(GATEWAY, "ubee_evw32c", "admin", "old-ubee-password")
+    credentials.store(NEW_HUAWEI, "ubee_evw32c", "admin", "old-ubee-password")
     remember_the_old_ubee(lan)
     code = cli.main(["doctor", "--host", GATEWAY])
     out = capsys.readouterr().out
@@ -175,7 +169,7 @@ def test_a_detected_box_without_credentials_says_how_to_log_in(
 def test_saved_credentials_for_the_right_driver_are_used_once_and_the_session_closed(
     lan: Lan, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    credentials.store(GATEWAY, "huawei_hg8xxx", "root", "secret")
+    credentials.store(NEW_HUAWEI, "huawei_hg8xxx", "root", "secret")
     code, data = run_doctor(capsys)
     assert code == 0 and data["ok"] is True
     assert row(data, "driver")["detail"] == "huawei_hg8xxx (detected HG8145X6-6Te)"
@@ -187,7 +181,7 @@ def test_saved_credentials_for_the_right_driver_are_used_once_and_the_session_cl
 def test_a_bad_stored_password_is_tried_once_by_doctor(
     lan: Lan, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    credentials.store(GATEWAY, "huawei_hg8xxx", "root", "not-the-password")
+    credentials.store(NEW_HUAWEI, "huawei_hg8xxx", "root", "not-the-password")
     code, data = run_doctor(capsys)
     session = row(data, "session")
     assert code == 8 and session["ok"] is False and "1 of 3" in session["detail"] + session["fix"]
@@ -212,7 +206,7 @@ def test_the_same_gateway_is_reported_unchanged(
             [Sighting(NEW_HUAWEI, GATEWAY, facts={"net": {"gateway": 1}})],
             at="2026-12-14T08:00:00+00:00",
         )
-    credentials.store(GATEWAY, "huawei_hg8xxx", "root", "secret")
+    credentials.store(NEW_HUAWEI, "huawei_hg8xxx", "root", "secret")
     _, data = run_doctor(capsys)
     gateway = row(data, "gateway")
     assert gateway["ok"] is True and NEW_HUAWEI in gateway["detail"] and gateway["fix"] == ""
@@ -231,7 +225,7 @@ def test_an_old_recorded_swap_is_history_not_a_warning(
             [Sighting(NEW_HUAWEI, GATEWAY, facts={"net": {"gateway": 1}})],
             at=from_epoch(time.time() - 3 * day),
         )
-    credentials.store(GATEWAY, "huawei_hg8xxx", "root", "secret")
+    credentials.store(NEW_HUAWEI, "huawei_hg8xxx", "root", "secret")
     _, data = run_doctor(capsys)
     assert row(data, "gateway")["ok"] is True  # swapped long ago: nothing to act on
     # the same swap, with the old box seen as the gateway days ago, IS still news
@@ -251,7 +245,7 @@ def test_the_gateway_row_goes_quiet_once_the_new_router_has_been_polled(
     is the latest gateway sighting), then the first poll of the new box."""
     day = 86400
     remember_the_old_ubee(lan, at=from_epoch(time.time() - 4 * day))
-    credentials.store(GATEWAY, "huawei_hg8xxx", "root", "secret")
+    credentials.store(NEW_HUAWEI, "huawei_hg8xxx", "root", "secret")
     with Inventory(lan.db) as inv:
         sighting = Sighting(NEW_HUAWEI, GATEWAY, facts={"net": {"gateway": 1}})
         inv.record_discovery([sighting], at=from_epoch(time.time() - 3600))
@@ -291,7 +285,7 @@ def test_the_last_poll_names_the_old_box_even_when_the_arp_table_is_silent(
         assert text in gateway["detail"], text
     assert "router login --driver huawei_hg8xxx --host 192.168.0.1" in gateway["fix"]
     # and it is the likely reason a driver saved for this host does not fit the box
-    credentials.store(GATEWAY, "ubee_evw32c", "admin", "old-ubee-password")
+    credentials.store(NEW_HUAWEI, "ubee_evw32c", "admin", "old-ubee-password")
     _, data = run_doctor(capsys)
     assert "replaced" in row(data, "driver")["detail"]
 
@@ -302,7 +296,7 @@ def test_a_poll_of_the_same_kind_of_box_is_no_swap(
     with Inventory(lan.db) as inv:
         info = RouterInfo("huawei_hg8xxx", GATEWAY, "HG8145X6-6Te", "Huawei")
         inv.record_poll(info, [], None, at="2026-12-14T08:00:00+00:00")
-    credentials.store(GATEWAY, "huawei_hg8xxx", "root", "secret")
+    credentials.store(NEW_HUAWEI, "huawei_hg8xxx", "root", "secret")
     _, data = run_doctor(capsys)
     assert not [c for c in data["checks"] if c["check"] == "gateway"]
 

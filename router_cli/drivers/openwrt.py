@@ -604,7 +604,7 @@ class OpenWrt(BaseDriver):
             summary=f"change the password of {user}",
             steps=[self._write("luci", "setPassword", {"username": user, "password": new})],
             destructive=True,
-            notes=["run `router login` again afterwards so the stored password matches"],
+            notes=["run `router login --refresh` afterwards so the stored password matches"],
         )
 
     def plan_reboot(self) -> WritePlan:

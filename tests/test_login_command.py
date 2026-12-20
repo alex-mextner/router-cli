@@ -1,8 +1,9 @@
-"""`router login`, as the owner meets it after a gateway swap: a Huawei ONT answers at the address
-where credentials.json still holds a Ubee. The command must look before it asks, never ask for a
-password it will not send, refuse to guess a driver the host does not answer to, and leave the
-saved login alone unless the new one worked. The last test runs the whole sequence the owner
-is told to run: login, doctor, status, uptime."""
+"""`router login` against one router (``--host``): a Huawei ONT answers at the gateway address.
+The command must look before it asks, never ask for a password it will not send, refuse to
+guess a driver the host does not answer to, report where host and driver came from, never use a
+stored driver the probe contradicts, and leave the stored login alone unless the new one worked.
+The last tests run the whole sequence the owner is told to run: login, doctor, status, uptime.
+(Logging into every router on the LAN is ``test_login_all.py``.)"""
 
 from __future__ import annotations
 
@@ -10,18 +11,19 @@ import getpass
 import io
 import json
 import warnings
-from pathlib import Path
 
 import pytest
+from fakelan import FakeLan
 from huawei_fakes import HuaweiFake
 
 from router_cli import cli, credentials
 from router_cli._errors import NetworkError, RouterError
-from router_cli.commands import _common, doctor, login
+from router_cli.commands import _common, doctor
 
 HOST = "192.168.0.1"
+MAC = "02:00:00:00:01:01"  # the Huawei ONT's LAN MAC
 ARGV = ["login", "--driver", "huawei", "--host", HOST, "--user", "root"]
-OLD_ENTRY = ("ubee_evw32c", "admin", "old-ubee-pw")  # what credentials.json held for the Ubee
+OLD_ENTRY = ("ubee_evw32c", "admin", "old-ubee-pw")  # a login stored for this MAC naming a Ubee
 
 
 class Prompt:
@@ -37,18 +39,20 @@ class Prompt:
 
 
 @pytest.fixture
-def lan(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> HuaweiFake:
-    """A Huawei ONT at the address; credentials.json (in a temp dir) holds the old Ubee."""
+def lan(monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan) -> HuaweiFake:
+    """A Huawei ONT answering at the gateway address (nothing stored yet)."""
     fake = HuaweiFake()
-    monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("ROUTER_CLI_DB", str(tmp_path / "inv.sqlite3"))
-    for name in ("DRIVER", "HOST", "USER"):
-        monkeypatch.delenv(f"ROUTER_CLI_{name}", raising=False)
-    for module in (login, _common, doctor):
-        monkeypatch.setattr(module, "HttpTransport", lambda base, timeout=8.0: fake)
+    fakelan.add(HOST, MAC, fake)
+    fakelan.gateway_ip = HOST
     monkeypatch.setattr(doctor, "default_gateway", lambda: "")
-    credentials.store(HOST, *OLD_ENTRY)
     return fake
+
+
+@pytest.fixture
+def old(lan: HuaweiFake) -> HuaweiFake:
+    """... and credentials.json holds a Ubee login for this very MAC (a hand edit)."""
+    credentials.store(MAC, *OLD_ENTRY)
+    return lan
 
 
 @pytest.fixture
@@ -59,7 +63,7 @@ def prompt(monkeypatch: pytest.MonkeyPatch) -> Prompt:
 
 
 def saved() -> tuple[str, str, str]:
-    entry = credentials.entry(HOST)
+    entry = credentials.entry(MAC)
     assert entry is not None
     return entry.driver, entry.username, entry.password
 
@@ -74,6 +78,7 @@ def test_it_looks_at_the_gateway_before_it_asks_for_the_password(
         "router-cli sends your password once and never retries"
     ) in err
     assert prompt.asked == [f"password for root@{HOST} (huawei_hg8xxx): "]
+    assert f"{HOST}: host from --host; driver huawei_hg8xxx from --driver" in err
     assert "logged in to 192.168.0.1 as root" in out
     assert "next: `router doctor`" in out
     assert saved() == ("huawei_hg8xxx", "root", "secret")
@@ -103,37 +108,75 @@ def test_a_login_that_cannot_work_is_refused_before_the_password_is_asked(
     assert words in capsys.readouterr().err
     assert prompt.asked == []  # nobody typed a password for nothing
     assert lan.logins == 0 and lan.token_requests == 0
-    assert saved() == OLD_ENTRY
+    assert credentials.entry(MAC) is None
 
 
-def test_the_saved_driver_of_the_old_device_does_not_outvote_what_answers(
-    lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
+def test_a_stored_driver_the_probe_contradicts_is_reported_and_not_used(
+    old: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert cli.main(["login", "--host", HOST, "--json"]) == 0  # no --driver, no --user
     out, err = capsys.readouterr()
-    assert f"{HOST} is a Huawei HG8145X6-6Te (driver huawei_hg8xxx); credentials.json had " in err
-    assert "ubee_evw32c for this address, which was another device" in err
+    assert f"{HOST} is a Huawei HG8145X6-6Te (driver huawei_hg8xxx); the login stored for " in err
+    assert "names ubee_evw32c, which the probe contradicts: not used" in err
+    assert f"{HOST}: host from --host; driver huawei_hg8xxx from the GET-only probe" in err
     result = json.loads(out)
     assert (result["driver"], result["user"]) == ("huawei_hg8xxx", "root")  # not the Ubee's admin
-    assert result["replaced"] == {"driver": "ubee_evw32c", "username": "admin"}
+    assert result["mac"] == MAC and result["status"] == "stored"
     assert saved() == ("huawei_hg8xxx", "root", "secret")
 
 
-def test_the_text_says_what_it_replaced(
+def test_the_text_says_where_it_stored_the_password(
     lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert cli.main(ARGV) == 0
     out = capsys.readouterr().out
-    assert "replaced the login saved for this address (ubee_evw32c, user admin)" in out
+    assert "password stored in file" in out and "mode 0600" in out
 
 
-def test_logging_in_again_as_the_same_device_replaces_nothing(
+def test_a_stored_login_is_never_sent_unless_asked(
     lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    credentials.store(HOST, "huawei_hg8xxx", "root", "older")
-    assert cli.main([*ARGV, "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["replaced"] is None
+    credentials.store(MAC, "huawei_hg8xxx", "root", "older", name="ont")
+    assert cli.main(ARGV) == 0
+    assert "a login is stored; no login was sent" in capsys.readouterr().out
+    assert prompt.asked == []
+    assert (lan.logins, lan.token_requests, len(lan.sent)) == (0, 0, 0)  # not a single login
+    assert saved() == ("huawei_hg8xxx", "root", "older")
+
+
+def test_check_tries_the_stored_login_once_and_asks_again_when_it_is_rejected(
+    lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    credentials.store(MAC, "huawei_hg8xxx", "root", "older", name="ont")
+    assert cli.main([*ARGV, "--check", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["status"] == "stored"
+    assert "the stored login is not accepted any more" in captured.err
     assert saved() == ("huawei_hg8xxx", "root", "secret")
+    entry = credentials.entry(MAC)
+    assert entry is not None and entry.name == "ont"  # the name the user knows it by is kept
+    assert lan.logins == 2  # the check, then the typed password
+
+
+def test_check_leaves_a_working_stored_login_alone(
+    lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    credentials.store(MAC, "huawei_hg8xxx", "root", "secret", name="ont")
+    assert cli.main([*ARGV, "--check"]) == 0
+    assert "the stored login still works; left as it is" in capsys.readouterr().out
+    assert prompt.asked == [] and lan.logins == 1
+
+
+def test_refresh_and_stdin_replace_a_stored_login_without_trying_it_first(
+    lan: HuaweiFake, prompt: Prompt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credentials.store(MAC, "huawei_hg8xxx", "root", "older", name="ont")
+    assert cli.main([*ARGV, "--refresh"]) == 0
+    assert len(prompt.asked) == 1 and lan.logins == 1  # only the typed password was sent
+    credentials.store(MAC, "huawei_hg8xxx", "root", "older", name="ont")
+    monkeypatch.setattr("sys.stdin", io.StringIO("secret\n"))
+    assert cli.main([*ARGV, "--password-stdin"]) == 0
+    assert lan.logins == 2 and saved()[2] == "secret"
 
 
 @pytest.mark.parametrize(
@@ -142,7 +185,7 @@ def test_logging_in_again_as_the_same_device_replaces_nothing(
     ids=["flag", "environment"],
 )
 def test_a_driver_the_user_named_that_does_not_answer_is_refused(
-    lan: HuaweiFake,
+    old: HuaweiFake,
     prompt: Prompt,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -155,7 +198,7 @@ def test_a_driver_the_user_named_that_does_not_answer_is_refused(
     err = capsys.readouterr().err
     assert f"{HOST} is a Huawei HG8145X6-6Te (driver huawei_hg8xxx), not ubee_evw32c" in err
     assert f"use --driver huawei_hg8xxx (or drop {source} to auto-detect)" in err
-    assert prompt.asked == [] and lan.logins == 0
+    assert prompt.asked == [] and old.logins == 0
     assert saved() == OLD_ENTRY
 
 
@@ -168,7 +211,7 @@ def test_a_wrong_password_is_tried_once_and_nothing_is_stored(
     assert "the Huawei gateway rejected the login" in err and "1 of 3 bad attempts" in err
     assert "nothing was stored" in err
     assert lan.logins == 1 and lan.logouts == 0  # once; and it never opened a session
-    assert saved() == OLD_ENTRY
+    assert credentials.entry(MAC) is None
 
 
 def test_the_second_wrong_password_is_the_last_one_it_will_send(
@@ -211,7 +254,7 @@ def test_a_terminal_that_cannot_hide_the_password_is_an_error(
     assert cli.main(ARGV) == 2
     err = capsys.readouterr().err
     assert "this terminal would show it as you type" in err and "--password-stdin" in err
-    assert lan.logins == 0 and saved() == OLD_ENTRY
+    assert lan.logins == 0 and credentials.entry(MAC) is None
 
 
 def test_end_of_input_at_the_prompt_is_a_message_not_a_traceback(
@@ -283,14 +326,15 @@ def test_status_before_login_never_sends_the_old_password_to_the_new_box(
 
 
 # ── any command, run with the old device's driver ────────────────────────────
-def test_a_command_run_with_the_saved_driver_of_the_old_device_ends_in_the_doctors_diagnosis(
-    lan: HuaweiFake, capsys: pytest.CaptureFixture[str]
+def test_a_command_run_with_a_stored_driver_the_box_contradicts_ends_in_the_doctors_diagnosis(
+    old: HuaweiFake, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # credentials.json still names the Ubee for the address; the Ubee's pages answer 403 there
+    # credentials.json names the Ubee for this MAC; the Ubee's pages answer 403 on a Huawei
     assert cli.main(["status"]) == 10
     err = capsys.readouterr().err
+    lan = old
     assert (
-        "router: ubee_evw32c is saved for this host in credentials.json, but 192.168.0.1 is a "
+        "router: ubee_evw32c is stored for this router in credentials.json, but 192.168.0.1 is a "
         "Huawei HG8145X6-6Te (driver huawei_hg8xxx)"
     ) in err
     assert "fix:  run `router login --driver huawei_hg8xxx --host 192.168.0.1 --user root`" in err
@@ -326,7 +370,7 @@ def test_a_driver_named_on_the_command_line_or_in_the_environment_gets_its_own_f
 def test_a_failure_of_the_driver_that_does_answer_is_shown_as_it_is(
     lan: HuaweiFake, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    credentials.store(HOST, "huawei_hg8xxx", "root", "secret")
+    credentials.store(MAC, "huawei_hg8xxx", "root", "secret")
     lan.overrides["/html/ssmp/deviceinfo/deviceinfo.asp"] = RouterError(
         what="the device page is not the documented one", why="no table", how="report it"
     )
@@ -337,7 +381,7 @@ def test_a_failure_of_the_driver_that_does_answer_is_shown_as_it_is(
 
 
 def test_a_host_that_stops_answering_during_the_look_keeps_the_original_error(
-    lan: HuaweiFake, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    old: HuaweiFake, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def down(*_: object) -> None:
         raise NetworkError(what=f"could not reach {HOST}", why="timed out", how="check the cable")

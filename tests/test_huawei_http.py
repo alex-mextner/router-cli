@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fakelan import FakeLan
 from helpers import creds
 from huawei_fakes import PAGES, fixture, login_page
 from loopback import serving
@@ -174,6 +175,7 @@ def test_a_session_the_gateway_dropped_is_replaced(gateway: tuple[str, State]) -
 
 def test_the_owners_sequence_over_real_http(
     gateway: tuple[str, State],
+    fakelan: FakeLan,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -181,10 +183,10 @@ def test_the_owners_sequence_over_real_http(
     """login, doctor, status, uptime: the commands the owner is told to run, through urllib and
     the cookie jar against the loopback gateway; credentials.json is the only link between them."""
     base, state = gateway
-    monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path / "cfg"))
-    monkeypatch.setenv("ROUTER_CLI_DB", str(tmp_path / "inv.sqlite3"))
     monkeypatch.setattr(doctor, "default_gateway", lambda: "")
-    host = base.removeprefix("http://")
+    mac = "02:00:00:00:01:01"
+    # the loopback server plays the ONT: its address answers ARP as `mac`, HTTP goes over urllib
+    fakelan.add("127.0.0.1", mac, HttpTransport(base))
 
     def run(*argv: str) -> dict[str, Any]:
         assert cli.main([*argv, "--host", base, "--json"]) == 0, argv
@@ -192,9 +194,11 @@ def test_the_owners_sequence_over_real_http(
 
     monkeypatch.setattr("sys.stdin", io.StringIO("secret\n"))
     login = run("login", "--driver", "huawei_hg8xxx", "--user", "root", "--password-stdin")
-    assert (login["host"], login["driver"], login["replaced"]) == (host, "huawei_hg8xxx", None)
-    assert oct((tmp_path / "cfg" / "credentials.json").stat().st_mode & 0o777) == "0o600"
-    saved = credentials.entry(host)
+    assert (login["host"], login["driver"], login["mac"]) == ("127.0.0.1", "huawei_hg8xxx", mac)
+    assert oct((tmp_path / "_private" / "config" / "credentials.json").stat().st_mode & 0o777) == (
+        "0o600"
+    )
+    saved = credentials.entry(mac)
     assert saved is not None and (saved.driver, saved.username) == ("huawei_hg8xxx", "root")
     assert state.sid is None  # the login that proved the password was closed again
 

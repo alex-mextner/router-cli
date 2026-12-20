@@ -54,6 +54,12 @@ router wifi --json                        # radios, SSIDs, channels (keys hidden
 router port-forward list --json
 router settings                           # every settings area; `router settings show <area>`
 router detect                             # which router/driver answers at the address (no login)
+router login --list                       # every router on the LAN: name, MAC, address, driver,
+                                          # login state (none / stored / stale; sends no login;
+                                          # --check tries each stored login once)
+router status <ip|mac|name|driver|model>  # any command: the router by one selector (--router);
+router status --all --json                # --all: every stored router (status, devices, uptime,
+                                          # doctor; mesh always reads every node)
 router doctor                             # what works and how to fix what doesn't; says when
                                           # the saved driver is not the box that answers (a
                                           # swapped gateway) and when the gateway MAC changed
@@ -70,14 +76,20 @@ router watch --for 10m                    # probe gateway/internet/DNS/link, sum
   never add `--yes` without the user's explicit go-ahead.
 - `router login` is for the HUMAN (it prompts for the password). If a command says
   "no active admin session", ask the user to run `router login`; do not ask for the
-  password in chat. It looks at the router first (GET only), refuses a locked or nearly
-  locked login before the prompt, tries the password once and stores it only if it worked.
+  password in chat. With no argument it logs into every router it finds (stored, classified
+  by netprint, the gateway, or recognised by a driver probe); `router login <selector>`
+  narrows it. It looks at each router first (GET only), refuses a locked or nearly locked
+  login before the prompt, tries the password once and stores it only if it worked.
+- A login belongs to a router's MAC, not its address: the address is found again by MAC when
+  a DHCP renew moves it (`router: <name> moved A -> B` on stderr), and `credentials.json`
+  holds none. A login saved for another device (a stale entry) is never sent anywhere;
+  `router forget <selector>` removes one. An ambiguous selector lists the candidates (exit 2).
   `status`/`uptime` `uptime_s` is seconds since boot, null when the router does not say.
 - Never try to fetch logout/reboot/reset pages; the tool refuses them anyway. There is no
   factory reset.
 - A Huawei ONT locks its web UI after 3 bad logins, and a login logs the human's browser
   out of the admin page. Never loop on a failing `router login`; if `router doctor` says the
-  saved driver belongs to the previous gateway, hand the user its `router login` command.
+  stored driver is not the one that answers, hand the user its `router login` command.
 - `--show-secrets` reveals Wi-Fi keys and passwords: only when the user asks for them.
 - Exit codes: 0 ok, 2 usage, 3 needs --yes, 4 unknown item, 5 not found, 6 unsupported
   by this router, 7 unreachable, 8 not logged in, 9 `diagnose --fail-on` matched,

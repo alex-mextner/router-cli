@@ -7,7 +7,7 @@ the answer is the first family that recognises the host: driver, model, vendor.
 from __future__ import annotations
 
 from .. import drivers
-from ..http import HttpTransport
+from ..lan import world as _world
 from . import _common as C
 
 NAME = "detect"
@@ -24,11 +24,12 @@ logs in. The first family in the registry's order that recognises the host answe
 def run(argv: list[str]) -> int:
     p = C.parser(NAME, SUMMARY, epilog=EPILOG)
     p.add_argument("--host", help="router address (default: saved default, then gateway)")
+    p.add_argument("--router", "-r", metavar="ROUTER", help="which router (IP, MAC, name, ...)")
     p.add_argument("--timeout", type=float, default=8.0)
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
     base = C.resolve_host(args)
-    found = drivers.detect(HttpTransport(base, timeout=args.timeout))
+    found = drivers.detect(_world.WORLD.transport(base, args.timeout))
     family = drivers.get(found[0]) if found else None
     result = {
         "host": base,
