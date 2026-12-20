@@ -13,11 +13,13 @@ from typing import Any
 import pytest
 from helpers import FIXTURES, UbeeFake, UbusFake, creds, ubee_page
 from huawei_fakes import HuaweiFake, fixture
+from keenetic_fakes import KeeneticFake
 
 from router_cli import cli
 from router_cli.commands import _common
 from router_cli.drivers.base import BaseDriver
 from router_cli.drivers.huawei_hg8xxx import HuaweiHG8xxx
+from router_cli.drivers.keenetic import Keenetic
 from router_cli.drivers.miwifi import MiWiFi
 from router_cli.drivers.openwrt import OpenWrt
 from router_cli.drivers.ubee_evw32c import UbeeEVW32C
@@ -92,12 +94,23 @@ def xiaomi(up_time: Any = MIWIFI_STATUS["upTime"]) -> MiWiFi:
     return MiWiFi(XiaomiFake(status), creds())
 
 
+def keenetic(system: str | None = None) -> Keenetic:
+    fake = KeeneticFake()
+    if system is not None:
+        fake.overrides["/rci/show/system"] = system
+    return Keenetic(fake, creds())
+
+
 Factory = Callable[[], BaseDriver]
 SAYS_UPTIME: list[Any] = [
     pytest.param(ubee, 94 * 86400 + 5122, "94 days 01h:25m:22s", id="ubee"),
     pytest.param(lambda: openwrt(OPENWRT["info"]), 93784, "1 days 02h:03m:04s", id="openwrt"),
     pytest.param(huawei, 93784, "1 days 02h:03m:04s", id="huawei"),
     pytest.param(xiaomi, 8220952, "95 days 03h:35m:52s", id="miwifi"),
+    pytest.param(keenetic, 123456, "1 days 10h:17m:36s", id="keenetic"),
+    pytest.param(
+        lambda: keenetic('{"uptime": 93784.9}'), 93784, "1 days 02h:03m:04s", id="keenetic-float"
+    ),
 ]
 SAYS_NOTHING: list[Any] = [
     # the Ubee passes on the words its page used; the others have nothing to write
@@ -105,9 +118,12 @@ SAYS_NOTHING: list[Any] = [
     pytest.param(lambda: openwrt({"load": [0, 0, 0]}), None, id="openwrt"),
     pytest.param(lambda: huawei(page_has_uptime=False), None, id="huawei"),
     pytest.param(lambda: xiaomi(None), None, id="miwifi"),
+    pytest.param(lambda: keenetic('{"hostname": "x"}'), None, id="keenetic"),
+    pytest.param(lambda: keenetic('{"uptime": "soon"}'), None, id="keenetic-text"),
     # a counter below zero is no uptime either
     pytest.param(lambda: openwrt({"uptime": -1}), None, id="openwrt-negative"),
     pytest.param(lambda: xiaomi("-5.00"), None, id="miwifi-negative"),
+    pytest.param(lambda: keenetic('{"uptime": -1}'), None, id="keenetic-negative"),
 ]
 
 

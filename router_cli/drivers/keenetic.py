@@ -78,6 +78,7 @@ from typing import Any, ClassVar
 
 from .._errors import (
     MissingTargetError,
+    NetworkError,
     NotLoggedInError,
     RouterCliError,
     RouterError,
@@ -117,6 +118,8 @@ class Challenge:
     realm: str
     challenge: str
     ndw4_offered: bool
+    ndw4_only: bool = False  # the ndw4 scheme is named and ndw2 is not (never inferred from a
+    # missing header: a broken answer is not "this firmware needs Argon2")
 
     @property
     def shown(self) -> str:
@@ -126,7 +129,7 @@ class Challenge:
     @property
     def usable(self) -> bool:
         """Whether the ndw2 proof can be computed (and was not withdrawn for ndw4 only)."""
-        return bool(self.realm and self.challenge)
+        return bool(self.realm and self.challenge) and not self.ndw4_only
 
 
 @dataclass
@@ -160,7 +163,9 @@ def read_challenge(exc: HttpStatusError) -> Challenge | None:
     if exc.status != 401 or not (realm or schemes):
         return None
     ndw4_only = NDW4 in schemes and NDW2 not in schemes
-    return Challenge(realm or "", "" if ndw4_only else (challenge or ""), NDW4 in schemes)
+    return Challenge(
+        realm or "", "" if ndw4_only else (challenge or ""), NDW4 in schemes, ndw4_only
+    )
 
 
 def parse(text: str) -> Any:
@@ -216,24 +221,51 @@ def rows(data: Any, key: str) -> list[dict[str, Any]]:
     return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
 
 
-def records(data: Any, key: str, what: str) -> list[dict[str, Any]]:
-    """The records of a list read, strictly: an empty list is an empty table, but a blank or
-    null answer, a null ``key`` or an unrelated object is an error. (A poll acting on "nothing
-    there" would clear the inventory's reservations or mark every device offline.)"""
-    if isinstance(data, dict) and "mac" not in data and data:
-        data = data.get(key)  # None (absent or null) is not a table
-        ok = isinstance(data, (list, dict))
-    else:
-        ok = isinstance(data, (list, dict))
-    if ok and isinstance(data, list):
-        ok = all(isinstance(row, dict) for row in data)
-    if not ok:
+def _table_of(data: Any, key: str) -> Any:
+    """The list of records in a table answer (a list, ``{key: [..]}``, or one record alone or
+    under ``key``), else None."""
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict):
+        return None
+    inner = data if "mac" in data else data.get(key)
+    if isinstance(inner, list):
+        return inner
+    if isinstance(inner, dict) and "mac" in inner:
+        return [inner]
+    return None
+
+
+def _readable_table(table: Any) -> bool:
+    """Every record names a MAC and, if there are any, one of them is readable: a table of
+    records that do not (`[{}]`) is as unreadable as no table, and must not read as "nobody is
+    here"."""
+    if table is None or not all(isinstance(row, dict) and "mac" in row for row in table):
+        return False
+    return not table or any(_mac(row.get("mac")) for row in table)
+
+
+def records(
+    data: Any, key: str, what: str, *, empty_object_ok: bool = False
+) -> list[dict[str, Any]]:
+    """The records of a list read, strictly. A table is a list of records, ``{key: [..]}``, or
+    a single record (an object with a ``mac``) alone or under ``key``; an empty list is the only
+    "none". A blank or null answer, ``{}``, a null ``key`` or an object that is none of those is
+    an error. (A poll acting on "nothing there" would clear the inventory's reservations or
+    mark every device offline.) ``empty_object_ok``: ``{}`` is "none" too, for a table that is
+    only displayed (the dynamic lease list: nothing acts on it)."""
+    if empty_object_ok and data == {}:
+        return []
+    table = _table_of(data, key)
+    if not _readable_table(table):
         raise RouterError(
             what=f"the Keenetic's {what} is not in a recognised shape",
-            why=_text(json.dumps(data)[:120]) or "",
+            # the shape only: a misrouted endpoint's payload may hold anything (keys, passwords)
+            why=f"got {type(data).__name__}"
+            + (f" of {len(data)}" if isinstance(data, (list, dict)) else ""),
             how="nothing was changed; is this a Keenetic behind a proxy?",
         )
-    return rows(data, key)
+    return list(table)
 
 
 def _first(value: int | None, fallback: int | None) -> int | None:
@@ -282,6 +314,24 @@ def _ip(value: Any) -> str | None:
     return None if str(ip) == NO_IP else str(ip)
 
 
+_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+
+
+def _lan_ip(value: Any) -> str | None:
+    """A client's address as :func:`_ip`, but only one a LAN client can have: loopback,
+    link-local, multicast, reserved and public addresses are the router's mistake (or a hostile
+    answer's) and are dropped rather than shown or reserved."""
+    text = _ip(value)
+    if text is None:
+        return None
+    ip = ipaddress.IPv4Address(text)
+    if ip.is_global or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        return None
+    if ip in _THIS_NETWORK:
+        return None
+    return text
+
+
 def _mac(value: Any) -> str | None:
     text = _text(value)
     if text is None or not is_mac(text):
@@ -309,6 +359,78 @@ def _is_reservation(row: dict[str, Any]) -> bool:
     return str(row.get("expires", "")).lower() == "infinity"
 
 
+def _authenticated(row: dict[str, Any]) -> bool | None:
+    """What a Wi-Fi record says about the client's handshake: True, False (it probed or failed
+    but is not connected), or None when the record has no flag, or one that is not a yes/no
+    (a wired host, an older firmware): that says nothing."""
+    value = row.get("authenticated")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value) if value in (0, 1) else None
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in {"yes", "true", "1", "up", "on"}:
+            return True
+        if word in {"no", "false", "0", "down", "off"}:
+            return False
+    return None
+
+
+def _radio_verdicts(stations: list[dict[str, Any]]) -> dict[tuple[str, str], bool]:
+    """(MAC, access point) -> whether the router's radio says the client authenticated (True
+    wins over False on the same link; a record with no clear flag says nothing)."""
+    says: dict[tuple[str, str], bool] = {}
+    for sta in stations:
+        flag, mac = _authenticated(sta), _mac(sta.get("mac"))
+        if mac and flag is not None:
+            key = (mac, _text(sta.get("ap")) or "")
+            says[key] = says.get(key, False) or flag
+    return says
+
+
+def _rejected_aps(says: dict[tuple[str, str], bool]) -> dict[str, set[str]]:
+    """MAC -> the access points ("" when unnamed) where the radio rejected it."""
+    out: dict[str, set[str]] = {}
+    for (mac, ap), ok in says.items():
+        if not ok:
+            out.setdefault(mac, set()).add(ap)
+    return out
+
+
+def _on_rejected_link(row: dict[str, Any], refused_aps: set[str]) -> bool:
+    """A hotspot row for this router's own radios whose access point the radio rejected."""
+    ap = _text(row.get("ap")) or ""
+    return (
+        bool(refused_aps)
+        and _controller_wifi(row)
+        and (not ap or ap in refused_aps or "" in refused_aps)
+    )
+
+
+def _station_connected(
+    sta: dict[str, Any],
+    mac: str,
+    listed: bool,
+    refused_by_hotspot: set[str],
+    says: dict[tuple[str, str], bool],
+) -> bool:
+    """Whether a station row counts: an explicit no never does, an explicit yes always does; a
+    flagless row only adds a client the hotspot already lists or neither source rejected."""
+    flag = _authenticated(sta)
+    if flag is not None or listed:
+        return flag is not False
+    if mac in refused_by_hotspot:
+        return False  # the hotspot says it is not authenticated, this row says nothing
+    return says.get((mac, _text(sta.get("ap")) or "")) is not False
+
+
+def _controller_wifi(row: dict[str, Any]) -> bool:
+    """A hotspot row for a client on THIS router's own radios (a mesh client's link is the
+    satellite's, and the router's own radios say nothing about it)."""
+    return bool(row.get("ap") or row.get("ssid")) and not row.get("mws")
+
+
 def _check_answer(_transport: Transport, previous: str) -> list[HttpRequest]:
     """After each write request: fail loudly when the router answered 200 with an error in
     the body, or with something that is not RCI JSON. (A dry run never executes a plan.)"""
@@ -332,22 +454,109 @@ def _check_answer(_transport: Transport, previous: str) -> list[HttpRequest]:
     return []
 
 
+_MISMATCH_HOW = (
+    "the part the router accepted is live but NOT saved (a reboot undoes it): check "
+    "`router leases --reserved`, then fix it on the router or save it with "
+    "`system configuration save`"
+)
+_DUPLICATE_HOW = (
+    "a duplicate binding is live but NOT saved (a reboot undoes it): remove the wrong one with "
+    "`router unreserve`, or on the router; do not save it"
+)
+
+
+def _not_as_requested(
+    mac: str,
+    ip: str | None,
+    mine: list[str],
+    shared: list[str],
+    name: str | None,
+    named: str | None,
+) -> RouterError:
+    why = f"{mac} is bound to {', '.join(mine) or 'nothing'} (expected {ip or 'nothing'})"
+    if shared:
+        why += f", also held by {shared[0]}"
+    if name:
+        why += f", named {named or 'nothing'} (expected {name})"
+    return RouterError(
+        what="the Keenetic accepted the change but it is not as requested",
+        why=why,
+        how=_DUPLICATE_HOW if shared else _MISMATCH_HOW,
+    )
+
+
+def _unsaved(why: str, *, unknown: bool = False, network: bool = False) -> RouterCliError:
+    """What is true when the change was applied and the save then failed, however it failed.
+    ``unknown``: the save got no usable answer (a timeout, a gateway error), so it may have
+    reached flash. ``network``: keep the network error and its exit code."""
+    how = (
+        "the save request got no usable answer, so it may or may not have been saved (a reboot "
+        "undoes it if not): run the command again (a reservation is re-applied and saved), "
+        "or for a removal run `system configuration save` on the router"
+        if unknown
+        else "a reboot undoes it until it is saved: run the command again (a reservation "
+        "is re-applied and saved), or for a removal run `system configuration save` on "
+        "the router"
+    )
+    error = NetworkError if network else RouterError
+    what = "the change is active on the Keenetic but saving it failed" + (
+        " or could not be confirmed" if unknown else ""
+    )
+    return error(what=what, why=why, how=how)
+
+
 def _check_save(transport: Transport, previous: str) -> list[HttpRequest]:
     """The same check for ``system configuration save``, worded for what is then true: the
     change is live and will not survive a reboot."""
+    # Only an explicit error status is a refusal; no usable answer (blank, a proxy's page, JSON
+    # without a status) may still have been saved before the reply was lost or replaced.
     try:
-        _check_answer(transport, previous)
-        if not rci_ack(previous):
-            raise RouterError(what="the save was not acknowledged", why=_text(previous[:120]) or "")
-    except RouterError as exc:
-        raise RouterError(
-            what="the change is active on the Keenetic but saving it failed",
-            why=exc.why or exc.what,
-            how="a reboot undoes it until it is saved: run the command again (a reservation "
-            "is re-applied and saved), or for a removal run `system configuration save` on "
-            "the router",
-        ) from exc
+        parse(previous)
+    except ValueError as exc:
+        raise _unsaved(_text(previous[:120]) or "an empty answer", unknown=True) from exc
+    message = rci_error(previous)
+    if message:
+        raise _unsaved(_text(message) or "the router answered with an error")
+    if not rci_ack(previous):
+        raise _unsaved("the save was not acknowledged", unknown=True)
     return []
+
+
+@dataclass
+class SaveStep(Deferred):
+    """``system configuration save`` as a step that sends itself, so that a failure of the
+    request (a timeout, a refused connection, an HTTP error) is worded as "live but NOT saved"
+    like a refusal in the answer, yet still carries its request so a dry run shows it
+    (:class:`KeeneticPlan` lists it among the plan's requests)."""
+
+    request: HttpRequest
+
+    @classmethod
+    def of(cls, request: HttpRequest) -> SaveStep:
+        def send(transport: Transport, _previous: str) -> list[HttpRequest]:
+            try:
+                answer = transport.send(request)
+            except (NetworkError, RouterError) as exc:
+                gateway = isinstance(exc, HttpStatusError) and exc.status in {502, 503, 504}
+                raise _unsaved(
+                    exc.why or exc.what,
+                    unknown=gateway or isinstance(exc, NetworkError),
+                    network=isinstance(exc, NetworkError),
+                ) from exc
+            return _check_save(transport, answer)
+
+        return cls(
+            "send the save request above and check that the router acknowledged it", send, request
+        )
+
+
+@dataclass
+class KeeneticPlan(WritePlan):
+    """A write plan whose save step is shown as the request it sends."""
+
+    @property
+    def requests(self) -> list[HttpRequest]:
+        return [*super().requests, *(s.request for s in self.steps if isinstance(s, SaveStep))]
 
 
 class Keenetic(BaseDriver):
@@ -392,6 +601,17 @@ class Keenetic(BaseDriver):
         except HttpStatusError as exc:
             found = read_challenge(exc)
             return (found.shown or "Keenetic") if found else None
+        except NetworkError as hung:
+            # Only /auth hanging is "not a Keenetic" (the transport's timeout bounds it), so the
+            # probes after this one (OpenWrt) still get their turn; a host that answers nothing
+            # at all is unreachable, and says so to detect() and to a caller that probes alone.
+            try:
+                transport.get("/")  # the page every probe shares: one GET per round in detect()
+            except NetworkError:
+                raise hung from None
+            except RouterError:
+                return None
+            return None
         except RouterError:
             return None  # no /auth here (404): some other family
         return None
@@ -416,7 +636,7 @@ class Keenetic(BaseDriver):
                 ) from exc
             if found.usable:
                 return found
-            if found.ndw4_offered:
+            if found.ndw4_only:
                 raise UnsupportedError(
                     what="this Keenetic only offers the ndw4 login (KeeneticOS 5.2+)",
                     why="ndw4 is SCRAM over SHA3-512 with Argon2id; router-cli has no "
@@ -684,7 +904,7 @@ class Keenetic(BaseDriver):
             out.append(
                 MeshMember(
                     mac=mac,
-                    ip=_ip(row.get("ip")),
+                    ip=_lan_ip(row.get("ip")),
                     name=_text(row.get("known-host") or row.get("hostname") or row.get("name")),
                     model=_text(row.get("model")),
                     firmware=_text(row.get("fw")),
@@ -732,7 +952,7 @@ class Keenetic(BaseDriver):
         rate = _int(link.get("txrate"))
         return Device(
             mac=_mac(row.get("mac")) or "",
-            ip=_ip(row.get("ip")),
+            ip=_lan_ip(row.get("ip")),
             hostname=_text(row.get("name")) or _text(row.get("hostname")),
             interface="wifi" if (ap or row.get("ssid") or mws) else "lan",
             band=band(ap),  # a mesh client's AP belongs to the satellite: its radio is unknown
@@ -754,44 +974,102 @@ class Keenetic(BaseDriver):
         if rate is not None:
             device.speed_kbps = rate * 1000
 
+    def _connected_hosts(
+        self,
+        hotspot: list[dict[str, Any]],
+        radio_says: dict[tuple[str, str], bool],
+        band: Callable[[str | None], str | None],
+    ) -> tuple[dict[str, Device], set[str], dict[str, dict[str, Any]]]:
+        """The hotspot rows that are connected now, by MAC; the MACs the hotspot itself says
+        are not authenticated; and the rows set aside (a later station may admit them)."""
+        refused_aps = _rejected_aps(radio_says)
+        by_mac: dict[str, Device] = {}
+        refused: set[str] = set()
+        held_back: dict[str, dict[str, Any]] = {}
+        for row in hotspot:
+            # Registered-but-offline hosts are not "connected now" (the inventory stamps every
+            # polled device as seen), and a host has one row per interface. A row without a
+            # readable MAC matches no device (the table as a whole was checked).
+            mac = _mac(row.get("mac"))
+            if not mac or mac in by_mac or not _truthy(row.get("active")):
+                continue
+            if _authenticated(row) is False:
+                refused.add(mac)
+                held_back.setdefault(mac, row)
+            elif _on_rejected_link(row, refused_aps.get(mac, set())):
+                held_back.setdefault(mac, row)
+            else:
+                by_mac[mac] = self._host_device(row, band)
+        return by_mac, refused, held_back
+
     def devices(self) -> list[Device]:
         band = self._band_lookup()
-        by_mac: dict[str, Device] = {}
-        for row in records(self._get("/rci/show/ip/hotspot"), "host", "host list"):
-            mac = _mac(row.get("mac"))
-            # Registered-but-offline hosts are not "connected now" (the inventory stamps every
-            # polled device as seen), and a host has one row per interface.
-            if mac and mac not in by_mac and _truthy(row.get("active")):
-                by_mac[mac] = self._host_device(row, band)
-        for sta in rows(self._optional("/rci/show/associations"), "station"):
+        stations = rows(self._optional("/rci/show/associations"), "station")
+        # A radio lists clients that associated but never authenticated: not connected, even if
+        # the hotspot table still names them. Judged per link: a wired host with the same MAC,
+        # and a mesh client (its link is a satellite's), are not affected by this router's radios.
+        radio_says = _radio_verdicts(stations)
+        hotspot = records(self._get("/rci/show/ip/hotspot"), "host", "host list")
+        by_mac, refused_by_hotspot, held_back = self._connected_hosts(hotspot, radio_says, band)
+        for sta in stations:
             mac = _mac(sta.get("mac"))
-            if mac:
-                device = by_mac.setdefault(mac, Device(mac=mac))
-                self._overlay_station(device, sta, band(_text(sta.get("ap"))))
+            if not mac or not _station_connected(
+                sta, mac, mac in by_mac, refused_by_hotspot, radio_says
+            ):
+                continue
+            if mac not in by_mac:  # admitted by the radio after all: keep what the hotspot knew
+                by_mac[mac] = (
+                    self._host_device(held_back[mac], band) if mac in held_back else Device(mac=mac)
+                )
+            self._overlay_station(by_mac[mac], sta, band(_text(sta.get("ap"))))
         return list(by_mac.values())
 
     def _bindings(self) -> list[dict[str, Any]]:
-        return records(self._get("/rci/show/ip/dhcp/bindings"), "lease", "lease table")
+        return records(
+            self._get("/rci/show/ip/dhcp/bindings"), "lease", "lease table", empty_object_ok=True
+        )
 
-    def _static(self) -> list[tuple[str, str]]:
+    def _static(self, *, unconfirmed_empty_ok: bool = False) -> list[tuple[str, str]]:
         """(mac, ip) of every configured ``ip dhcp host``. A read that fails is an error, never
-        an empty table (a plan or an inventory poll would act on "no bindings"); only a 404,
-        the path of a router with none configured [INFERENCE], is empty."""
+        an empty table (a plan or an inventory poll would act on "no bindings"): a 404, ``{}``
+        and any other shape included. Only an explicit empty list means none.
+
+        ``unconfirmed_empty_ok`` is for the one reader that cannot do harm by being told "none"
+        when the router says nothing: the address-conflict check of a reservation, whose write
+        is read back strictly afterwards (also for a second owner of the address). A 404 and
+        ``{}`` are then an empty table, so a router that answers them for an empty table can
+        still be given its first reservation."""
         try:
             data = self._get("/rci/ip/dhcp/host")
         except HttpStatusError as exc:
             if exc.status != 404:
                 raise
-            data = []
+            if unconfirmed_empty_ok:
+                return []
+            raise RouterError(
+                what="the Keenetic has no static binding table at /rci/ip/dhcp/host (HTTP 404)",
+                why="a missing table is not read as having no bindings: that would let a poll "
+                "clear the reservations it knows",
+                how="nothing was changed; check that the account may read the running "
+                "configuration, and `router detect`",
+            ) from exc
         out = []
-        for row in records(data, "host", "static binding table"):
-            mac, ip = _mac(row.get("mac")), _ip(row.get("ip"))
+        for row in records(
+            data,
+            "host",
+            "static binding table (/rci/ip/dhcp/host)",
+            empty_object_ok=unconfirmed_empty_ok,
+        ):
+            mac, ip = _mac(row.get("mac")), _lan_ip(row.get("ip"))
             if not (mac and ip):
                 raise RouterError(
-                    what="a static binding of the Keenetic has no readable MAC and address",
-                    why=_text(json.dumps(row)[:120]) or "",
-                    how="nothing was changed; the binding table is in a shape this driver does "
-                    "not know",
+                    what="a static binding of the Keenetic has no readable MAC and LAN address",
+                    # parsed values only: a misrouted endpoint's fields may hold anything
+                    why=f"MAC {mac or 'unreadable'}, address "
+                    + (ip or ("outside the LAN" if _ip(row.get("ip")) else "unreadable")),
+                    how="nothing was changed; a binding to an address outside the LAN (public, "
+                    "loopback, link-local) or in a shape this driver does not know blocks every "
+                    "reservation command until it is fixed on the router",
                 )
             out.append((mac, ip))
         return out
@@ -812,7 +1090,7 @@ class Keenetic(BaseDriver):
         out: list[Lease] = []
         seen: set[tuple[str, str]] = set()
         for row in self._bindings():
-            mac, ip = _mac(row.get("mac")), _ip(row.get("ip"))
+            mac, ip = _mac(row.get("mac")), _lan_ip(row.get("ip"))
             if mac is None or ip is None:
                 continue
             seen.add((mac, ip))
@@ -859,10 +1137,11 @@ class Keenetic(BaseDriver):
                 "read the binding back before saving",
                 lambda _transport, _previous: self._read_back(mac, ip, name),
             ),
-            HttpRequest(
-                "POST", RCI, kind="write", json_body=[SAVE], note="system configuration save"
+            SaveStep.of(
+                HttpRequest(
+                    "POST", RCI, kind="write", json_body=[SAVE], note="system configuration save"
+                )
             ),
-            Deferred("check that the router acknowledged the save", _check_save),
         ]
 
     def _read_back(self, mac: str, ip: str | None, name: str | None) -> list[HttpRequest]:
@@ -880,18 +1159,18 @@ class Keenetic(BaseDriver):
             ) from exc
 
     def _expect_binding(self, mac: str, ip: str | None, name: str | None) -> list[HttpRequest]:
-        found = dict(self._static()).get(mac)
+        table = self._static()  # every row: a MAC listed twice must not hide an address's owner
+        mine = [bound for other, bound in table if other == mac]
+        shared = [other for other, bound in table if ip and bound == ip and other != mac]
         named = self._names(strict=True).get(mac) if name else None
-        if found != ip or (name and named != name):
-            raise RouterError(
-                what="the Keenetic accepted the change but it is not as requested",
-                why=f"{mac} is bound to {found or 'nothing'} (expected {ip or 'nothing'})"
-                + (f", named {named or 'nothing'} (expected {name})" if name else ""),
-                how="the part the router accepted is live but NOT saved (a reboot undoes it): "
-                "check `router leases --reserved`, then fix it on the router or save it with "
-                "`system configuration save`",
-            )
-        return []
+        if mine == ([ip] if ip else []) and not shared and (not name or named == name):
+            return []
+        raise _not_as_requested(mac, ip, mine, shared, name, named)
+
+    _SAVE_NOTE = (
+        "`system configuration save` writes the router's whole running configuration to flash: "
+        "any other change made on the router and not yet saved is saved with this one"
+    )
 
     _SHAPE_NOTE = (
         "request shape: the documented `ip dhcp host` / `known host` CLI commands as RCI JSON "
@@ -900,13 +1179,20 @@ class Keenetic(BaseDriver):
 
     def plan_reserve(self, mac: str, ip: str, name: str | None) -> WritePlan:
         mac, ip = normalize_mac(mac), validate_ipv4(ip)
+        if _lan_ip(ip) is None:  # before anything is sent: the read-back would refuse it
+            raise UsageError(
+                what=f"{ip} is not an address a LAN client can have",
+                why="loopback, link-local, multicast, reserved and public addresses are refused",
+                how="use an address in the router's LAN subnet",
+            )
         label = _text(name)
         commands: list[dict[str, Any]] = []
         if label:
             commands.append({"known": {"host": {"mac": mac, "name": label}}})
         commands.append({"ip": {"dhcp": {"host": {"mac": mac, "ip": ip}}}})
-        static = dict(self._static())
-        for other_mac, other_ip in static.items():
+        table = self._static(unconfirmed_empty_ok=True)
+        static = dict(table)
+        for other_mac, other_ip in table:
             if other_ip == ip and other_mac != mac:
                 raise UsageError(
                     what=f"{ip} is already reserved for {other_mac}",
@@ -916,7 +1202,7 @@ class Keenetic(BaseDriver):
         # Even an existing binding is sent again: the settings are idempotent, and the save that
         # follows makes a binding a failed earlier save left only in the running config last.
         again = static.get(mac) == ip
-        return WritePlan(
+        return KeeneticPlan(
             summary=(
                 f"re-apply and save the reservation of {ip} for {mac}"
                 if again
@@ -925,7 +1211,7 @@ class Keenetic(BaseDriver):
             + (f" ({label})" if label else ""),
             steps=self._write(commands, f"ip dhcp host {mac} {ip}", mac, ip, label),
             verified=False,
-            notes=[self._SHAPE_NOTE, "saved with `system configuration save`"],
+            notes=[self._SHAPE_NOTE, self._SAVE_NOTE],
         )
 
     def plan_unreserve(self, mac: str) -> WritePlan:
@@ -935,7 +1221,7 @@ class Keenetic(BaseDriver):
             raise MissingTargetError(
                 what=f"{mac} has no static lease", why="", how="`router leases`"
             )
-        return WritePlan(
+        return KeeneticPlan(
             summary=f"remove the reservation of {mac} ({static[mac]})",
             steps=self._write(
                 [{"ip": {"dhcp": {"host": {"mac": mac, "no": True}}}}],
@@ -946,6 +1232,7 @@ class Keenetic(BaseDriver):
             verified=False,
             notes=[
                 self._SHAPE_NOTE,
+                self._SAVE_NOTE,
                 "the device stays registered (`known host`); only its fixed address goes",
             ],
         )

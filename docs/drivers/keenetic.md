@@ -14,7 +14,9 @@ brand).
 `GET /auth` answers `401` on a Keenetic with the headers `X-NDM-Realm` (the model line, for example
 `Keenetic Ultra`), `X-NDM-Challenge` and a `WWW-Authenticate: x-ndw2-interactive ...` scheme. No other
 family sends them, so `router detect` needs one GET and no credentials. The realm is the model string
-`detect` reports.
+`detect` reports. A `/auth` that hangs while the host's landing page (`/`) still answers means "not a Keenetic" for
+that probe only: detection goes on to the later drivers (OpenWrt). A host that answers nothing at
+all is unreachable (a network error), for `detect` and for a probe that runs alone.
 
 ## Login
 
@@ -41,10 +43,12 @@ A session lasts 300 seconds idle; the driver logs in again once when a read is r
   command sends one login request and never retries.
 - **KeeneticOS 5.2+ `ndw4`.** Newer firmware adds a second scheme (SCRAM over SHA3-512 with Argon2id)
   and some builds stop accepting the `ndw2` proof. The Python standard library has no Argon2 and this
-  project has no third-party runtime dependency, so only `ndw2` is spoken. A router that offers
-  nothing else is refused before any password is sent (`router login` says why); a rejected password
-  on a router that offers both says the scheme may be the cause. [INFERENCE] which builds are
-  affected comes from a third-party report, not from a device here.
+  project has no third-party runtime dependency, so only `ndw2` is spoken. A router whose
+  `WWW-Authenticate` names `x-ndw4-interactive` and not `x-ndw2-interactive` is refused before any
+  password is sent (`router login` says why); a missing `X-NDM-Realm` / `X-NDM-Challenge` header on
+  an answer that names ndw2 is a broken answer ("sent no login challenge"), never "ndw4 only". A
+  rejected password on a router that offers both says the scheme may be the cause. [INFERENCE] which
+  builds are affected comes from a third-party report, not from a device here.
 - The user needs the "Web interface" permission. Using a dedicated read-only user is fine for
   every read below; static DHCP writes need write access.
 - There is no logout request: sessions are per cookie, not global, so none is left open for the LAN.
@@ -54,9 +58,27 @@ A session lasts 300 seconds idle; the driver logs in again once when a read is r
 | Command | RCI path | Notes |
 | --- | --- | --- |
 | `router status` (`--json` for radios and mesh members) | `/rci/show/version`, `/rci/show/system`, `/rci/show/interface`, `/rci/show/mws/member` | model, firmware, uptime, WAN address (the interface with `defaultgw`), LAN address (`Bridge0`), radios (channel, band), mesh members |
-| `router devices` | `/rci/show/ip/hotspot`, `/rci/show/associations`, `/rci/show/interface` | every connected host (registered-but-offline hosts are left out, as the inventory stamps every polled device as seen); Wi-Fi band from the radio's channel, signal/rate/mode from the live station list |
+| `router devices` | `/rci/show/ip/hotspot`, `/rci/show/associations`, `/rci/show/interface` | every connected host (registered-but-offline hosts are left out, as the inventory stamps every polled device as seen; a Wi-Fi station the router marks `authenticated: false` is not connected either, judged per access point; a flag that is not a clear yes/no says nothing); Wi-Fi band from the radio's channel, signal/rate/mode from the live station list |
 | `router leases` | `/rci/show/ip/dhcp/bindings`, `/rci/ip/dhcp/host`, `/rci/show/ip/hotspot` | `expires: "infinity"` or a configured binding is a reservation; configured bindings never leased are listed inactive |
 | `router leases --reserved` | `/rci/ip/dhcp/host` (+ names from the hotspot list) | static DHCP bindings |
+
+Every list read is strict: only an empty list (`[]`, `{"host": []}`, `{"lease": []}`) is "none". A
+blank or null answer, `{}`, a null key, an object of another shape or (for `/rci/ip/dhcp/host`) an
+HTTP 404 is an error and nothing is acted on, because a poll that read "no bindings" would clear the
+reservations it knows (the dynamic lease list, which is only displayed, also accepts `{}`).
+Records without a `mac` (`[{}]`) and a table where no record has a readable MAC are errors too (a
+single active host with an unreadable MAC is skipped); a rejected JSON table never echoes the answer, only its shape. [INFERENCE] a router
+with no static bindings answers `[]` there; if one answers 404 or `{}` instead, `router leases`
+fails with a message naming the path. One reader tolerates it, because being told "none" cannot harm there: the address-conflict check
+of `router reserve` (so the first reservation can be made; its write is read back strictly,
+including for a second owner of the address). Removing the table's ONLY binding on such a router
+is applied but cannot be confirmed (an empty-looking answer is not proof the removal worked), so
+nothing is saved and the message says to run `system configuration save` on the router. Client and binding
+addresses must be LAN addresses: loopback,
+link-local, multicast, reserved and public addresses are dropped (a device keeps its row without an
+address; a lease row is skipped; a static binding that has one is an error that blocks the
+reservation commands until it is fixed on the router), and `router reserve` refuses such an address
+before anything is sent.
 
 Identity (`RouterInfo.macs`): every MAC the router reports in `show interface`, the LAN bridge
 (`Bridge0`) first, then other bridges, then ports and the Wi-Fi radios and access-point BSSIDs
@@ -95,7 +117,12 @@ agrees across several public clients but no capture from a real router was avail
 
 Each plan is sent as: the commands, a check of the answer, a read-back of the static bindings (and
 the name), then `system configuration save` and a check that the router acknowledged it; nothing that
-did not apply is saved. The command fails when a body holds an `error` status, is not JSON (a proxy
+did not apply is saved. `--dry-run` shows the save request. A save that fails at the network level
+(or is answered with an error) says the change is live but NOT saved; when the save got no usable
+answer (a timeout or other network error, a 502/503/504 from something in front of the router) it
+says it may or may not have been saved, and keeps a network error's exit code. `system configuration save`
+writes the router's whole running configuration, not only this binding: another change made on the
+router and not yet saved is saved with it (the plan says so in its notes). The command fails when a body holds an `error` status, is not JSON (a proxy
 page), or the binding (and name) is not as requested afterwards, because a Keenetic can answer 200 to
 a refused or ignored change. An address already reserved for another MAC is refused before anything is sent. A
 reservation that already exists is sent again and saved (the settings are idempotent), so repeating
