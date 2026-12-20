@@ -20,7 +20,7 @@ from router_cli._errors import (
 from router_cli.drivers import DRIVERS, detect
 from router_cli.drivers import get as get_driver
 from router_cli.drivers.base import Capability, execute
-from router_cli.drivers.mikrotik import MikroTik, _ros_seconds
+from router_cli.drivers.mikrotik import MikroTik, _path_fields, _resolve, _ros_seconds
 from router_cli.http import HttpRequest, render_requests
 
 
@@ -61,9 +61,10 @@ def test_probe_ignores_other_vendors_and_error_pages() -> None:
 def test_login_sends_basic_credentials_and_nothing_else() -> None:
     d, fake = driver()
     d.login("admin", "secret")
-    (request,) = fake.sent
+    request, bare = fake.sent  # the second asks the same without credentials (see below)
     assert (request.method, request.path, request.kind) == ("GET", "/rest/system/identity", "login")
     assert dict(request.headers)["Authorization"] == "Basic YWRtaW46c2VjcmV0"
+    assert (bare.method, bare.path) == (request.method, request.path)
     assert d.session_active() and d.end_session() is False  # stateless: nothing to log out of
 
 
@@ -767,3 +768,260 @@ def test_a_static_lease_lists_its_own_address_not_the_old_live_one() -> None:
     data["ip/dhcp-server/lease"][0]["address"] = "10.7.0.22"  # moved; the client still has .21
     leases = {x.mac: x for x in driver(RouterOSFake(data))[0].leases()}
     assert leases["02:00:00:00:21:01"].ip == "10.7.0.22"
+
+
+# ── the plan is checked again just before it writes ──────────────────────────
+LEASES = "ip/dhcp-server/lease"
+
+
+def _lease(fake: RouterOSFake, ident: str) -> dict[str, str]:
+    return next(r for r in fake.data[LEASES] if r[".id"] == ident)
+
+
+def test_unreserve_aborts_when_the_record_now_belongs_to_another_client() -> None:
+    d, fake = driver()
+    plan = d.plan_unreserve("02:00:00:00:21:04")
+    _lease(fake, "*4")["mac-address"] = "02:00:00:00:21:77"  # an admin re-used the record
+    with pytest.raises(RouterError) as err:
+        execute(plan, fake)
+    assert "changed" in err.value.what
+    assert not fake.writes() and _lease(fake, "*4")["mac-address"] == "02:00:00:00:21:77"
+
+
+def test_unreserve_aborts_when_the_address_changed_or_the_lease_went_dynamic() -> None:
+    d, fake = driver()
+    plan = d.plan_unreserve("02:00:00:00:21:04")
+    _lease(fake, "*4")["address"] = "10.7.0.44"
+    with pytest.raises(RouterError):
+        execute(plan, fake)
+    _lease(fake, "*4")["address"] = "10.7.0.40"
+    _lease(fake, "*4")["dynamic"] = "true"
+    with pytest.raises(RouterError):
+        execute(plan, fake)
+    assert not fake.writes()
+
+
+def test_unreserve_aborts_when_the_record_is_gone() -> None:
+    d, fake = driver()
+    plan = d.plan_unreserve("02:00:00:00:21:04")
+    fake.data[LEASES] = [r for r in fake.data[LEASES] if r[".id"] != "*4"]
+    with pytest.raises(RouterError):
+        execute(plan, fake)
+    assert not fake.writes()
+
+
+def test_unreserve_with_two_leases_checks_each_record_before_its_delete() -> None:
+    data = tables()
+    data[LEASES].append(
+        {
+            ".id": "*A",
+            "address": "10.8.0.40",
+            "mac-address": "02:00:00:00:21:04",
+            "server": "dhcp2",
+            "dynamic": "false",
+            "disabled": "false",
+            "status": "waiting",
+        }
+    )
+
+    class Racing(RouterOSFake):
+        def _write(self, request: HttpRequest, menu: str, record: str | None) -> str:
+            answer = super()._write(request, menu, record)
+            if request.method == "DELETE" and record == "*4":  # between the two DELETEs
+                _lease(self, "*A")["mac-address"] = "02:00:00:00:21:77"
+            return answer
+
+    d, fake = driver(Racing(data))
+    plan = d.plan_unreserve("02:00:00:00:21:04")
+    assert len(plan.requests) == 2
+    with pytest.raises(RouterError):
+        execute(plan, fake)
+    assert [r.path for r in fake.writes()] == ["/rest/ip/dhcp-server/lease/*4"]
+    assert _lease(fake, "*A")["mac-address"] == "02:00:00:00:21:77"  # the other client's survives
+
+
+def test_reserve_update_aborts_when_the_record_changed_after_planning() -> None:
+    d, fake = driver()
+    plan = d.plan_reserve("02:00:00:00:21:01", "10.7.0.22", "NAS")
+    _lease(fake, "*1")["mac-address"] = "02:00:00:00:21:77"
+    with pytest.raises(RouterError):
+        execute(plan, fake)
+    assert not fake.writes()
+
+
+def test_reserve_make_static_aborts_when_the_live_lease_changed_after_planning() -> None:
+    d, fake = driver()
+    plan = d.plan_reserve("02:00:00:00:21:02", "10.7.0.50", None)
+    _lease(fake, "*2")["mac-address"] = "02:00:00:00:21:77"  # the id went to another client
+    with pytest.raises(RouterError):
+        execute(plan, fake)
+    assert not fake.writes() and _lease(fake, "*2")["dynamic"] == "true"
+    _lease(fake, "*2")["mac-address"] = "02:00:00:00:21:02"
+    _lease(fake, "*2")["address"] = "10.7.0.111"  # it renewed at another address
+    with pytest.raises(RouterError):
+        execute(plan, fake)
+    assert not fake.writes()
+
+
+def test_reserve_make_static_still_runs_both_steps_when_nothing_changed() -> None:
+    d, fake = driver()
+    execute(d.plan_reserve("02:00:00:00:21:02", "10.7.0.50", "Phone"), fake)
+    assert [r.method for r in fake.writes()] == ["POST", "PATCH"]
+
+
+def test_reserve_add_aborts_when_a_lease_for_the_mac_or_the_address_appeared() -> None:
+    d, fake = driver()
+    plan = d.plan_reserve("02:00:00:00:21:09", "10.7.0.90", "Camera")
+    fake.data[LEASES].append(
+        {
+            ".id": "*B",
+            "address": "10.7.0.91",
+            "mac-address": "02:00:00:00:21:09",
+            "dynamic": "false",
+            "disabled": "false",
+        }
+    )  # an admin reserved the camera meanwhile
+    with pytest.raises(RouterError):
+        execute(plan, fake)
+    fake.data[LEASES].pop()
+    fake.data[LEASES].append(
+        {
+            ".id": "*C",
+            "address": "10.7.0.90",
+            "mac-address": "02:00:00:00:21:55",
+            "dynamic": "false",
+            "disabled": "false",
+        }
+    )  # or gave the address to someone else
+    with pytest.raises((RouterError, UsageError)):  # a refusal that names the new owner
+        execute(plan, fake)
+    assert not fake.writes()
+
+
+# ── login: the answer must come from the origin that was asked ───────────────
+def test_login_rejects_an_answer_that_ignores_the_credentials() -> None:
+    class Impostor(RouterOSFake):
+        """What a redirect to another origin looks like: the transport strips the Authorization
+        header there, and the other server answers a JSON object with a name anyway."""
+
+        def send(self, request: HttpRequest) -> str:
+            self.sent.append(request)
+            return '{"name": "somebody-else"}'
+
+    fake = Impostor()
+    d = MikroTik(fake, creds("admin", "secret"))
+    with pytest.raises(RouterError):
+        d.login("admin", "secret")
+    assert not d.session_active()
+
+
+def test_the_credential_free_probe_of_a_login_carries_no_authorization() -> None:
+    d, fake = driver()
+    d.login("admin", "secret")
+    bare = [r for r in fake.sent if "Authorization" not in dict(r.headers)]
+    assert len(bare) == 1 and bare[0].method == "GET" and bare[0].kind == "login"
+
+
+# ── raw get: redaction follows the resolved path and the content ─────────────
+@pytest.mark.parametrize(
+    "path",
+    ["ip/./dhcp-client", "ip/dhcp-server/../dhcp-client", "ip//dhcp-client", "ip/%64hcp-client"],
+)
+def test_raw_get_refuses_a_path_that_is_not_written_plainly(path: str) -> None:
+    d, fake = driver()
+    with pytest.raises(UsageError):
+        d.raw_get(path)
+    assert not [r for r in fake.sent if r.path.startswith("/rest/ip")]
+
+
+def test_raw_get_redacts_by_the_menu_it_resolves_to() -> None:
+    data = tables()
+    data["ip/dhcp-client"][0]["script"] = ":log info hunter2"
+    d, _ = driver(RouterOSFake(data))
+    for typed in ("/ip/dhcp-client/", "rest/ip/dhcp-client", "/rest/ip/dhcp-client?disabled=false"):
+        assert "hunter2" not in d.raw_get(typed), typed
+
+
+def test_raw_get_redacts_scripts_whatever_the_menu_is_called() -> None:
+    data = tables()
+    data["tool/traffic-monitor"] = [{"name": "tm", "on-event": ":log info hunter2"}]
+    data["ip/neighbor"] = [
+        {"name": "hunter3", "addresses": "10.7.0.0/24", "read-access": "yes", "write-access": "no"}
+    ]  # a community table, served where a path-rewriting proxy put it
+    d, _ = driver(RouterOSFake(data))
+    out = d.raw_get("tool/traffic-monitor") + d.raw_get("ip/neighbor")
+    assert "hunter" not in out and "tm" in out and "10.7.0.0/24" in out
+
+
+# ── duplicate leases for one MAC and address on different servers ────────────
+def _second_server(row: dict[str, str], **changes: str) -> dict[str, str]:
+    return {**row, ".id": "*D", "server": "dhcp2", **changes}
+
+
+def test_two_live_leases_at_the_requested_address_are_ambiguous() -> None:
+    data = tables()
+    data[LEASES].append(_second_server(data[LEASES][1]))
+    d, _ = driver(RouterOSFake(data))
+    with pytest.raises(UsageError) as err:
+        d.plan_reserve("02:00:00:00:21:02", "10.7.0.101", None)
+    assert "dhcp1" in err.value.what and "dhcp2" in err.value.what
+
+
+def test_two_static_leases_at_the_address_that_need_a_change_are_ambiguous() -> None:
+    data = tables()
+    data[LEASES].append(_second_server(data[LEASES][0], status="waiting"))
+    d, _ = driver(RouterOSFake(data))
+    with pytest.raises(UsageError) as err:
+        d.plan_reserve("02:00:00:00:21:01", "10.7.0.21", "renamed")
+    assert "dhcp1" in err.value.what and "dhcp2" in err.value.what
+    assert not d.plan_reserve("02:00:00:00:21:01", "10.7.0.21", "nas").steps  # nothing to change
+
+
+# ── static WAN address ───────────────────────────────────────────────────────
+def _static_uplink() -> dict[str, Any]:
+    data = tables()
+    data["ip/dhcp-client"] = []
+    data["ip/address"] = [
+        {
+            "address": "192.168.100.2/24",  # the modem's admin network, first on the interface
+            "interface": "ether1",
+            "actual-interface": "ether1",
+            "dynamic": "false",
+            "disabled": "false",
+            "invalid": "false",
+        },
+        *data["ip/address"],
+    ]
+    return data
+
+
+def test_a_static_wan_address_is_the_one_on_the_gateways_network() -> None:
+    wan = driver(RouterOSFake(_static_uplink()))[0].status().wan
+    assert wan is not None and (wan.ipv4, wan.netmask, wan.gateway) == (
+        "10.99.0.20",
+        "255.255.255.0",
+        "10.99.0.1",
+    )
+
+
+def test_a_static_wan_address_is_not_guessed_when_no_address_reaches_the_gateway() -> None:
+    data = _static_uplink()
+    data["ip/address"] = data["ip/address"][:1] + data["ip/address"][2:]  # only the modem's
+    wan = driver(RouterOSFake(data))[0].status().wan
+    assert wan is not None and wan.ipv4 is None and wan.gateway == "10.99.0.1"
+
+
+# ── an out-of-range lease time ───────────────────────────────────────────────
+def test_a_lease_time_beyond_the_calendar_does_not_abort_the_listing() -> None:
+    data = tables()
+    data[LEASES][1]["expires-after"] = "1000000w"
+    d, _ = driver(RouterOSFake(data))
+    leases = {x.mac: x for x in d.leases()}
+    assert leases["02:00:00:00:21:02"].expires is None and "02:00:00:00:21:03" in leases
+
+
+def test_a_menu_is_matched_in_lower_case_for_redaction() -> None:
+    assert _path_fields("snmp/community") == _path_fields("SNMP/Community".lower()) == {"name"}
+    assert _resolve("/rest/SNMP/Community")[1] == "snmp/community"
+    assert _path_fields("system/script/environment/x") == {"value"}
+    assert not _path_fields("system/script")

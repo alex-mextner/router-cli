@@ -84,13 +84,23 @@ class RouterOSFake:
         return self._write(request, menu, record)
 
     def _read(self, request: HttpRequest, menu: str, record: str | None, query: str) -> str:
-        if record is not None or menu not in self.data:
+        if menu not in self.data:
             raise _http_error(request, 400, "Bad Request")
         rows = self.data[menu]
+        if record is not None:
+            return self._record(request, rows, record)
         if query and isinstance(rows, list):  # `?key=value`: every pair must match
             wanted = dict(pair.split("=", 1) for pair in query.split("&"))
             rows = [r for r in rows if all(r.get(k) == v for k, v in wanted.items())]
         return json.dumps(rows)
+
+    @staticmethod
+    def _record(request: HttpRequest, rows: Any, record: str) -> str:
+        """One record by id, as an object."""
+        found = [r for r in rows if r.get(".id") == record] if isinstance(rows, list) else []
+        if not found:
+            raise _http_error(request, 404, "Not Found")
+        return json.dumps(found[0])
 
     def _write(self, request: HttpRequest, menu: str, record: str | None) -> str:
         if request.method in ("PUT", "PATCH") or record == "make-static":

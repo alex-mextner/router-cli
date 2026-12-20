@@ -13,7 +13,7 @@ from helpers import creds
 from loopback import serving
 from mikrotik_fakes import tables
 
-from router_cli._errors import NetworkError, NotLoggedInError, SafetyError
+from router_cli._errors import NetworkError, NotLoggedInError, RouterError, SafetyError
 from router_cli.drivers.base import execute
 from router_cli.drivers.mikrotik import MikroTik
 from router_cli.http import HttpTransport
@@ -59,11 +59,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             menu, record = f"{menu}/{last}" if menu else last, ""
         rows = state.data.get(menu)
         if self.command == "GET":
-            self._answer(200 if rows is not None else 400, json.dumps(rows))
+            self._answer(*self._read(rows, record))
         elif self.command in ("PUT", "POST") and ctype != "application/json":
             self._answer(415)
         else:
             self._answer(*self._mutate(state, menu, record, rows or [], body))
+
+    @staticmethod
+    def _read(rows: Any, record: str) -> tuple[int, str]:
+        if rows is None:
+            return 400, "null"
+        if not record:
+            return 200, json.dumps(rows)
+        found = [r for r in rows if r[".id"] == "*" + record]  # one record, as an object
+        return (200, json.dumps(found[0])) if found else (404, "")
 
     def _mutate(
         self, state: State, menu: str, record: str, rows: list[Any], body: bytes
@@ -107,7 +116,8 @@ def test_reads_and_a_reservation_over_real_http(monkeypatch: pytest.MonkeyPatch)
     assert patch[1] == "/rest/ip/dhcp-server/lease/*2"
     assert post[3] == patch[3] == "application/json" and post[2] == patch[2] == BASIC
     assert json.loads(patch[4]) == {"address": "10.7.0.50", "comment": "Phone"}
-    assert all(entry[2] == BASIC for entry in state.log)  # every request, no session
+    # every request carries the header (no session), but the login's one credential-free probe
+    assert [(e[0], e[1]) for e in state.log if e[2] != BASIC] == [("GET", "/rest/system/identity")]
 
 
 def test_a_new_static_lease_is_a_json_put_and_a_removal_a_bodiless_delete(
@@ -153,6 +163,41 @@ def test_credentials_do_not_follow_a_redirect_to_another_origin(
         with pytest.raises(NotLoggedInError):  # the second origin got no header: 401
             d.login("admin", "secret")
     assert elsewhere.log and all(entry[2] is None for entry in elsewhere.log)
+
+
+class Impostor(http.server.BaseHTTPRequestHandler):
+    """Another origin that answers a JSON object with a name to anybody."""
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        payload = b'{"name": "somebody-else"}'
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def test_a_login_redirected_to_another_origin_is_not_verified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (
+        serving(Impostor, None, monkeypatch) as other,
+        serving(Redirector, other, monkeypatch) as router,
+    ):
+        d = MikroTik(HttpTransport(router), creds("admin", "secret"))
+        with pytest.raises(RouterError) as err:
+            d.login("admin", "secret")
+        assert "not the router that was asked" in err.value.what and not d.session_active()
+
+
+def test_a_real_login_is_verified_over_real_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = State()
+    with serving(Handler, state, monkeypatch) as base:
+        d = MikroTik(HttpTransport(base), creds("admin", "secret"))
+        d.login("admin", "secret")
+    assert [entry[2] for entry in state.log] == [BASIC, None]  # with credentials, then without
 
 
 def test_a_real_401_is_a_login_error(monkeypatch: pytest.MonkeyPatch) -> None:

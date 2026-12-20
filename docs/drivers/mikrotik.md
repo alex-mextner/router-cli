@@ -24,8 +24,10 @@ Read-only use: `policy=read,api,rest-api`.
 
 REST is served by the `www` service over HTTP and by `www-ssl` over HTTPS. HTTP Basic credentials
 travel on every request, so on a LAN you do not fully trust prefer HTTPS
-(`--host https://192.168.88.1`; router-cli does not verify the certificate of a LAN address, so
-HTTPS stops passive sniffing but not an active man-in-the-middle). If
+(`--host https://192.168.88.1`). **router-cli does not verify the TLS certificate of a LAN
+address** (private, link-local, loopback, `.local`/`.lan`: RouterOS certificates are self-signed),
+for every driver, so HTTPS stops passive sniffing but not an active man-in-the-middle; that is
+decided in the shared transport, not per stored endpoint, and is not changed by this driver. If
 the router answers `403` to `/rest`, REST is switched off on that protocol
 (`/ip/service/webserver set rest-plain=yes`, or use HTTPS).
 
@@ -43,6 +45,10 @@ succeeded on, under the router's MAC: later commands (bare `router status`, `dia
 address change too) use that endpoint and refuse to fall back to plain HTTP. A redirect to another
 origin, or from HTTPS back to HTTP, is followed without the Authorization header, and a redirect
 chain that leaves the router's host and then switches to HTTPS is refused rather than replayed.
+`router login` checks that the identity answer came from the host it asked: it repeats the
+request **without** credentials and accepts the login only if that is refused with `401`. The
+transport drops the `Authorization` header when a redirect leaves the origin, so an answer that
+does not depend on the header is another host's, and is refused.
 A login that is already stored over plain HTTP is not re-recorded by a plain `router login`: switch
 it to HTTPS with `router login --refresh --host https://...`. `router diagnose` identifies the box
 by its WebFig landing page, so it needs `index-secure=yes` (the default) to be reachable.
@@ -59,11 +65,11 @@ a bare `401` any web server could send). A router that serves REST only over HTT
 
 | Command | REST menus |
 | --- | --- |
-| `router status` | `system/resource` (version, board, uptime, CPU, memory), `system/identity`, `ip/address` (LAN address), `ip/dhcp-client` (WAN: address, mask, gateway, DNS; else the active default route in `ip/route` and the address on its interface, which also covers static and PPPoE uplinks), `ip/neighbor` |
+| `router status` | `system/resource` (version, board, uptime, CPU, memory), `system/identity`, `ip/address` (LAN address), `ip/dhcp-client` (WAN: address, mask, gateway, DNS; else the active default route in `ip/route` and the address on its interface that can reach the route's gateway, which also covers static and PPPoE uplinks: an uplink port that also carries a management address for a modem reports no WAN address rather than that one when none reaches the gateway), `ip/neighbor` |
 | identity (`RouterInfo`, shown by `status`) | `system/routerboard` (model, serial; absent on a CHR, then the board name is the model), `interface` |
 | `router devices` | `ip/arp` (the router's own MACs and the uplink's gateway are left out), `ip/dhcp-server/lease` (bound leases: host name, expiry; a bound lease's address wins over a stale ARP entry), the Wi-Fi registration table |
 | `router leases` | `ip/dhcp-server/lease` (`dynamic` or `reservation`; `active` = bound) |
-| `router raw get <menu>` | any read-only REST path, JSON; keys that look secret (password, key, psk, token, ...) are always replaced, `--show-secrets` does not reveal them |
+| `router raw get <menu>` | any read-only REST path, JSON; keys that look secret (password, key, psk, token, ...) and code fields (`source`, `script`, `*-script`, `on-event`, `on-up`, `on-down`) are always replaced, whatever the menu is called, `--show-secrets` does not reveal them. A record that looks like an SNMP community or a container variable is replaced too. The path must be plain (`ip/dhcp-client`, with or without `/rest`): dot segments, empty segments and percent escapes are refused |
 
 Wi-Fi clients come from `interface/wifi/registration-table` (the `wifi` / `wifi-qcom` packages),
 `interface/wifiwave2/registration-table` (the same package before 7.13) and
@@ -89,7 +95,7 @@ a confirmed run). Every plan says that its request shape follows the documentati
 
 | Command | Requests |
 | --- | --- |
-| `router reserve <mac> <ip> [--name N]` | the client holds a lease now: `POST /rest/ip/dhcp-server/lease/make-static` `{"numbers": "<id>"}` turns it static **in place** (nothing is deleted), then `PATCH .../lease/<id>` for a different address or a name. No lease for the MAC: `PUT /rest/ip/dhcp-server/lease` `{"address","mac-address","comment"}`. A static lease already exists: `PATCH` with only what changes (address, comment, re-enable); with one static lease per DHCP server the one that has the requested address is meant, and if none has it the command refuses and asks you to `unreserve` first. Already as asked: no request |
+| `router reserve <mac> <ip> [--name N]` | the client holds a lease now: `POST /rest/ip/dhcp-server/lease/make-static` `{"numbers": "<id>"}` turns it static **in place** (nothing is deleted), then `PATCH .../lease/<id>` for a different address or a name. No lease for the MAC: `PUT /rest/ip/dhcp-server/lease` `{"address","mac-address","comment"}`. A static lease already exists: `PATCH` with only what changes (address, comment, re-enable); with one static lease per DHCP server the one that has the requested address is meant, and if none has it the command refuses and asks you to `unreserve` first. The same MAC at the same address on two servers (two live leases, or two static leases that both need a change) is ambiguous and refused. Already as asked: no request |
 | `router unreserve <mac>` | `DELETE .../lease/<id>` for each static lease of the MAC. **Destructive** (needs `--yes`) |
 
 `server` is left unset, which is RouterOS's `all` (valid on every DHCP server). The name goes in
@@ -98,6 +104,14 @@ address another client holds *dynamically* right now is allowed with a note. A c
 address until it renews or reconnects. The `make-static` body uses `numbers`, RouterOS's name
 for the console's unnamed item argument; that request, like the rest, is not captured from a
 device.
+
+**Checked again before it writes.** Each lease write is preceded by a read of that record: its
+id, MAC, address, server and static/dynamic state (and, for an edit, its comment and enabled
+state) must still be what the plan was made from, and a new lease is added only if the MAC still
+has the leases it had and nobody else holds the address. Otherwise the command stops with
+"changed since this plan was made", having sent nothing (`unreserve` of several leases checks each
+before its own `DELETE`). RouterOS reuses record ids, so a stale plan could otherwise rewrite or
+delete another client's lease. A small window remains between that read and the write itself.
 
 Record ids come from the router's own answer and are used in a request path only when they have
 RouterOS's `*1A` shape.

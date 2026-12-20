@@ -41,7 +41,11 @@ CAVEATS
       drops the body, so "this menu does not exist" (REST: 400) and other refusals look alike.
       Optional reads (routerboard, a Wi-Fi package that is not installed) therefore treat any
       refusal other than 400/404 is an error (403 and a proxy's 429/503 included).
-    * ``raw_get`` redacts secret-looking keys itself (``--show-secrets`` cannot reveal them).
+    * ``raw_get`` redacts secret-looking keys and code fields itself (``--show-secrets`` cannot
+      reveal them), by the plain path it requests and by what each record looks like.
+    * ``login`` repeats the identity request without credentials and wants a 401: the transport
+      strips ``Authorization`` on a redirect to another origin, so an answer that ignores it is
+      not the router's. A lease write is preceded by a read of its record (``Deferred``).
     * Credentials: the saved host loses an ``https://`` scheme (``credentials.json`` keys by bare
       host), so a router that is HTTPS-only needs ``--host https://...`` (or ``ROUTER_CLI_HOST``)
       on every command until the credential store keeps the scheme.
@@ -81,11 +85,12 @@ from ..models import (
     normalize_mac,
     validate_ipv4,
 )
-from .base import BaseDriver, Capability, WritePlan
+from .base import BaseDriver, Capability, Deferred, Step, WritePlan
 
 Row = dict[str, str]
 
 REST = "/rest"
+IDENTITY = "/rest/system/identity"
 LEASES = "/rest/ip/dhcp-server/lease"
 ROUTES = "/rest/ip/route?dst-address=0.0.0.0/0&routing-table=main"
 _STATUS = re.compile(r"answered HTTP (\d{3})")
@@ -147,16 +152,36 @@ class MikroTik(BaseDriver):
     def login(self, user: str, password: str) -> None:
         self._auth = _basic(user, password)
         try:
-            identity = self._get(f"{REST}/system/identity", kind="login")
+            identity = self._get(IDENTITY, kind="login")
             if not isinstance(identity, dict) or "name" not in identity:
                 raise RouterError(
                     what="the host did not answer like RouterOS's REST API",
                     why=f"/rest/system/identity returned {json.dumps(identity)[:80]}",
                     how="check the address, and that it is a RouterOS 7 router (`router detect`)",
                 )
+            self._require_credentials_matter()
         except RouterCliError:
             self._auth = None
             raise
+
+    def _require_credentials_matter(self) -> None:
+        """The same question without credentials must be refused. The transport follows a
+        redirect and strips the ``Authorization`` header when it leaves the origin that was
+        asked, so an answer that does not depend on the header can be another host's: only the
+        origin that received the credentials may accept them and refuse their absence."""
+        bare = HttpRequest("GET", IDENTITY, kind="login", headers=(("Accept", "application/json"),))
+        try:
+            self.transport.send(bare)
+        except RouterError as exc:
+            if _status_of(exc) == 401:
+                return
+            raise _translate(exc, self.host) from exc
+        raise RouterError(
+            what="the host answered without credentials, so it is not the router that was asked",
+            why="a login that was redirected to another origin loses its Authorization header",
+            how=f"check the address (`--host {_bare(self.host)}`) and that no redirect "
+            "or proxy sits in front of the router",
+        )
 
     def session_active(self) -> bool:
         return self._auth is not None
@@ -377,21 +402,17 @@ class MikroTik(BaseDriver):
 
     def _wan_from_default_route(self) -> WanInfo | None:
         """No bound DHCP client (static or PPPoE uplink): the best active default route says
-        through which gateway and interface the router reaches out, ``ip/address`` which address;
-        all three come from that one route."""
+        through which gateway and interface the router reaches out; the address is the one on
+        that interface that can reach the gateway (an uplink port may carry a second, management
+        address for a modem)."""
         uplink = self._uplink()
         if not uplink.routes:
             return None
         gateway, iface = uplink.routes[0]
         wan = WanInfo(gateway=gateway)
-        for addr in self._rows(f"{REST}/ip/address"):
-            if _flag(addr.get("disabled")) or _flag(addr.get("invalid")):
-                continue
-            if iface and iface in (addr.get("actual-interface"), addr.get("interface")):
-                ip, _, prefix = addr.get("address", "").partition("/")
-                if is_ipv4(ip):
-                    wan.ipv4, wan.netmask = ip, _mask(prefix)
-                    break
+        chosen = _uplink_address(self._rows(f"{REST}/ip/address"), iface, gateway)
+        if chosen is not None:
+            wan.ipv4, wan.netmask = chosen
         return wan if wan.ipv4 or wan.gateway else None
 
     def neighbors(self) -> list[Neighbor]:
@@ -510,20 +531,18 @@ class MikroTik(BaseDriver):
         """The JSON a read-only REST path answers, pretty-printed, with every secret-looking
         value (passwords, keys, PSKs, tokens: RouterOS shows them to a user with the
         ``sensitive`` policy) replaced. ``ip/arp`` and ``/rest/ip/arp`` are the same menu; the
-        path guard still refuses reboot/reset/... paths."""
-        text = path.strip()
-        if not text.startswith("/"):
-            text = "/" + text
-        if text != REST and not text.startswith(REST + "/"):
-            text = REST + text
-        extra = {k for menu, keys in _SECRET_FIELDS.items() if menu in text for k in keys}
-        return json.dumps(_redacted(self._get(text), extra), indent=2, sort_keys=True)
+        path guard still refuses reboot/reset/... paths. The menu is the one the path resolves
+        to (a path with dot segments, empty segments or percent escapes is refused, so what is
+        redacted is what is requested); what the answer itself looks like (code fields, a
+        community table, an environment variable) is redacted wherever it was served from."""
+        text, menu = _resolve(path)
+        return json.dumps(_redacted(self._get(text), _path_fields(menu)), indent=2, sort_keys=True)
 
     # ── write plans: static DHCP leases ──────────────────────────────────────
     def _write(self, method: str, path: str, body: dict[str, Any] | None = None) -> HttpRequest:
         return self._request(method, path, "write", body)
 
-    def _plan(self, summary: str, steps: list[HttpRequest], destructive: bool = False) -> WritePlan:
+    def _plan(self, summary: str, steps: list[Step], destructive: bool = False) -> WritePlan:
         return WritePlan(
             summary=summary,
             steps=[*steps],
@@ -537,9 +556,7 @@ class MikroTik(BaseDriver):
         comment = name.strip() if name and name.strip() else None
         leases = self._rows(LEASES)
         _refuse_taken(leases, mac, ip)
-        plan = self._plan_reserve(
-            [r for r in leases if _mac_of(r) == mac and _id_of(r)], mac, ip, comment
-        )
+        plan = self._plan_reserve(_leases_of(leases, mac), mac, ip, comment)
         busy = next((r for r in leases if _is_dynamic_holder(r, mac, ip)), None)
         if plan.steps and busy is not None:
             plan.notes.append(
@@ -561,28 +578,21 @@ class MikroTik(BaseDriver):
         body: dict[str, Any] = {"address": ip, "mac-address": mac.upper()}
         if comment is not None:
             body["comment"] = comment
-        return self._plan(f"reserve {ip} for {mac}", [self._write("PUT", LEASES, body)])
+        return self._plan(
+            f"reserve {ip} for {mac}",
+            [self._still_new(mine, mac, ip), self._write("PUT", LEASES, body)],
+        )
 
     def _plan_make_static(
         self, dynamic: list[Row], mac: str, ip: str, comment: str | None
     ) -> WritePlan:
         """``make-static`` turns the live lease into a static one in place: the client never
         loses its lease, and nothing is deleted."""
-        ranked = sorted(
-            dynamic,
-            key=lambda r: (_first_ipv4(r.get("address")) != ip, r.get("status") != "bound"),
-        )
-        held = [r for r in ranked if r.get("status") == "bound"]
-        if len(held) > 1 and _first_ipv4(held[0].get("address")) != ip:
-            servers = ", ".join(r.get("server") or "all" for r in held)
-            raise UsageError(
-                what=f"{mac} holds leases on several DHCP servers ({servers})",
-                why=f"none of them is at {ip}, and router-cli cannot tell which one is meant",
-                how="reserve the address it already has on that server, or `router reserve` "
-                "after it has disconnected from the others",
-            )
-        row = ranked[0]
-        steps = [self._write("POST", f"{LEASES}/make-static", {"numbers": row[".id"]})]
+        row = _live_lease(dynamic, mac, ip)
+        steps: list[Step] = [
+            self._unchanged(row),
+            self._write("POST", f"{LEASES}/make-static", {"numbers": row[".id"]}),
+        ]
         changes: dict[str, Any] = {}
         if _first_ipv4(row.get("address")) != ip:
             changes["address"] = ip
@@ -599,31 +609,17 @@ class MikroTik(BaseDriver):
         return plan
 
     def _plan_update(self, static: list[Row], mac: str, ip: str, comment: str | None) -> WritePlan:
-        """Bring the MAC's existing static lease in line. With one per DHCP server the one that
-        already has the requested address is the one meant; with none of them there is no telling
-        which to move, so the user chooses."""
-        row = next((r for r in static if _first_ipv4(r.get("address")) == ip), None)
-        if row is None:
-            if len(static) > 1:
-                servers = ", ".join(r.get("server") or "all" for r in static)
-                raise UsageError(
-                    what=f"{mac} has {len(static)} static leases (servers: {servers})",
-                    why=f"none of them is for {ip}, and router-cli cannot tell which to move",
-                    how="`router unreserve` it, then reserve the address you want",
-                )
-            row = static[0]
-        changes: dict[str, Any] = {}
-        if _first_ipv4(row.get("address")) != ip:
-            changes["address"] = ip
-        if comment is not None and row.get("comment") != comment:
-            changes["comment"] = comment
-        if _flag(row.get("disabled")):
-            changes["disabled"] = "no"
-        if not changes:
+        """Bring the MAC's existing static lease in line."""
+        row = _static_lease(static, mac, ip, comment)
+        changes = _static_changes(row, ip, comment) if row else {}
+        if row is None or not changes:
             return WritePlan(summary=f"{mac} is already reserved at {ip}; nothing to do")
         return self._plan(
             f"update the static lease {row['.id']}: {mac} -> {ip}",
-            [self._write("PATCH", f"{LEASES}/{row['.id']}", changes)],
+            [
+                self._unchanged(row, whole=True),
+                self._write("PATCH", f"{LEASES}/{row['.id']}", changes),
+            ],
         )
 
     def plan_unreserve(self, mac: str) -> WritePlan:
@@ -636,8 +632,49 @@ class MikroTik(BaseDriver):
         shown = ", ".join(_first_ipv4(r.get("address")) or "?" for r in rows)
         return self._plan(
             f"remove the static lease of {mac} ({shown})",
-            [self._write("DELETE", f"{LEASES}/{r['.id']}") for r in rows],
+            [
+                step
+                for r in rows
+                for step in (self._unchanged(r), self._write("DELETE", f"{LEASES}/{r['.id']}"))
+            ],
             destructive=True,
+        )
+
+    # ── the plan is checked again just before it writes ──────────────────────
+    def _unchanged(self, row: Row, whole: bool = False) -> Deferred:
+        """Immediately before a write to the record ``row`` was planned from: it is still that
+        record (id, MAC, address, static or dynamic, server; with ``whole`` also its comment
+        and enabled state). RouterOS reuses record ids, and an administrator may edit leases
+        while the plan waits, so a stale plan could rewrite or delete another client's lease."""
+        planned = _lease_state(row, whole)
+
+        def check(transport: Transport, previous: str) -> list[HttpRequest]:
+            try:
+                now = self._object(f"{LEASES}/{row['.id']}")
+            except _Refused as exc:
+                if exc.status not in (400, 404):  # the record is gone: also a change
+                    raise
+                now = {}
+            if _lease_state(now, whole) != planned:
+                raise _lease_changed(f"the lease {row['.id']}")
+            return []
+
+        return Deferred(f"before writing, re-read lease {row['.id']} and stop if it changed", check)
+
+    def _still_new(self, mine: list[Row], mac: str, ip: str) -> Deferred:
+        """Immediately before a lease is added: the MAC still has the leases it had (none that
+        an edit could now be duplicating) and no other client holds a static lease at ``ip``."""
+        planned = [_lease_state(r, True) for r in mine]
+
+        def check(transport: Transport, previous: str) -> list[HttpRequest]:
+            leases = self._rows(LEASES)
+            _refuse_taken(leases, mac, ip)
+            if [_lease_state(r, True) for r in _leases_of(leases, mac)] != planned:
+                raise _lease_changed(f"the leases of {mac}")
+            return []
+
+        return Deferred(
+            f"before adding, re-read the leases of {mac} and stop if they changed", check
         )
 
 
@@ -676,8 +713,108 @@ def _edits_static(static: list[Row], dynamic: list[Row], ip: str) -> bool:
     return bool(static)
 
 
+def _servers(rows: list[Row]) -> str:
+    return ", ".join(r.get("server") or "all" for r in rows)
+
+
+def _several_live(mac: str, ip: str, pool: list[Row], at_ip: bool) -> UsageError:
+    if at_ip:
+        return UsageError(
+            what=f"{mac} has a lease at {ip} on several DHCP servers ({_servers(pool)})",
+            why="router-cli cannot tell which of them is meant",
+            how="`router reserve` it after the device has disconnected from the others",
+        )
+    return UsageError(
+        what=f"{mac} holds leases on several DHCP servers ({_servers(pool)})",
+        why=f"none of them is at {ip}, and router-cli cannot tell which one is meant",
+        how="reserve the address it already has on that server, or `router reserve` "
+        "after it has disconnected from the others",
+    )
+
+
+def _live_lease(dynamic: list[Row], mac: str, ip: str) -> Row:
+    """The live lease ``make-static`` acts on: the one at ``ip`` (the bound one when several
+    are), else the bound one. Two candidates, such as one MAC and address on two DHCP servers,
+    are ambiguous: there is no telling which is meant."""
+    ranked = sorted(
+        dynamic,
+        key=lambda r: (_first_ipv4(r.get("address")) != ip, r.get("status") != "bound"),
+    )
+    held = [r for r in ranked if r.get("status") == "bound"]
+    at_ip = [r for r in ranked if _first_ipv4(r.get("address")) == ip]
+    pool = ([r for r in at_ip if r in held] or at_ip) if at_ip else held
+    if len(pool) > 1:
+        raise _several_live(mac, ip, pool, bool(at_ip))
+    return ranked[0]
+
+
+def _static_lease(static: list[Row], mac: str, ip: str, comment: str | None) -> Row | None:
+    """The static lease an edit to ``ip`` is about; None when nothing needs editing. With one
+    per DHCP server the one that has the requested address is meant (of several that do, the
+    one that differs from the request); with none of them there is no telling which to move."""
+    at_ip = [r for r in static if _first_ipv4(r.get("address")) == ip]
+    if len(at_ip) > 1:
+        differing = [r for r in at_ip if _static_changes(r, ip, comment)]
+        if len(differing) > 1:
+            raise UsageError(
+                what=f"{mac} has {len(differing)} static leases at {ip} that differ from the "
+                f"request (servers: {_servers(differing)})",
+                why="router-cli cannot tell which of them is meant",
+                how="`router unreserve` it, then reserve the address you want",
+            )
+        return differing[0] if differing else None
+    if at_ip:
+        return at_ip[0]
+    if len(static) > 1:
+        raise UsageError(
+            what=f"{mac} has {len(static)} static leases (servers: {_servers(static)})",
+            why=f"none of them is for {ip}, and router-cli cannot tell which to move",
+            how="`router unreserve` it, then reserve the address you want",
+        )
+    return static[0]
+
+
 def _mac_of(row: Row) -> str | None:
     return _mac(row.get("mac-address"))
+
+
+def _leases_of(leases: list[Row], mac: str) -> list[Row]:
+    """The records of ``mac`` that can be addressed by id."""
+    return [r for r in leases if _mac_of(r) == mac and _id_of(r)]
+
+
+def _lease_state(row: Row, whole: bool = False) -> tuple[object, ...]:
+    """What a lease plan depends on, normalised: the record's identity, and with ``whole`` the
+    fields a plan edits."""
+    identity: tuple[object, ...] = (
+        row.get(".id"),
+        _mac_of(row),
+        _first_ipv4(row.get("address")),
+        _flag(row.get("dynamic")),
+        row.get("server") or "all",
+    )
+    return (*identity, row.get("comment") or "", _flag(row.get("disabled"))) if whole else identity
+
+
+def _lease_changed(what: str) -> RouterError:
+    return RouterError(
+        what=f"{what} changed since this plan was made",
+        why="another administrator (or the router) edited the leases; the plan would now act "
+        "on a different record",
+        how="run the command again",
+    )
+
+
+def _static_changes(row: Row, ip: str, comment: str | None) -> dict[str, Any]:
+    """What it takes to bring a static lease to ``ip`` (and ``comment``), enabled."""
+    changes: dict[str, Any] = {}
+    if _first_ipv4(row.get("address")) != ip:
+        changes["address"] = ip
+    if comment is not None and row.get("comment") != comment:
+        changes["comment"] = comment
+    if _flag(row.get("disabled")):
+        changes["disabled"] = "no"
+    return changes
 
 
 def _refuse_taken(leases: list[Row], mac: str, ip: str) -> None:
@@ -840,9 +977,14 @@ class _Uplink:
             )
 
 
-def _translate(exc: RouterError, base: str) -> RouterCliError:
+def _status_of(exc: RouterError) -> int | None:
+    """The HTTP status the transport put into its error text."""
     found = _STATUS.search(exc.what)
-    code = int(found.group(1)) if found else None
+    return int(found.group(1)) if found else None
+
+
+def _translate(exc: RouterError, base: str) -> RouterCliError:
+    code = _status_of(exc)
     if code == 401:
         return NotLoggedInError(
             what="RouterOS rejected the login",
@@ -909,24 +1051,63 @@ def _mask(prefix: str) -> str | None:
 
 
 _SECRET_KEY = re.compile(r"pass|secret|key|psk|token|community|(?:^|-)pin(?:$|-)", re.I)
-# where the secret is in a field with an ordinary name
+# fields that hold code a router runs (scripts, scheduler and netwatch hooks, PPP and DHCP
+# events): they embed passwords whatever the menu is called
+_CODE_KEY = re.compile(r"source|script|on-event|on-up|on-down|[a-z-]+-script", re.I)
+# a secret in a field with an ordinary name, by menu
 _SECRET_FIELDS = {
     "snmp/community": {"name"},
     "container/envs": {"value"},
-    "system/script": {"source"},
     "system/script/environment": {"value"},
-    "system/scheduler": {"on-event"},
-    "ip/dhcp-client": {"script"},
-    "ip/dhcp-server": {"lease-script"},
-    "tool/netwatch": {"up-script", "down-script", "test-script"},
-    "ppp/profile": {"on-up", "on-down"},
 }
 
 
-def _redacted(value: Any, extra: set[str]) -> Any:
+def _resolve(path: str) -> tuple[str, str]:
+    """(the path to request, the lower-case menu it names) for what a user typed. Only a plain
+    ``a/b/c`` path (with or without ``/rest`` in front, a query after it) is accepted."""
+    base, question, query = path.strip().partition("?")
+    parts = base.strip("/").split("/") if base.strip("/") else []
+    if parts[:1] == ["rest"]:
+        parts = parts[1:]
+    if any(not p or p in (".", "..") or "%" in p or "\\" in p for p in parts):
+        raise UsageError(
+            what=f"{path!r} is not a plain REST path",
+            why="empty or dot segments and percent escapes would make the request name a "
+            "different menu than the one that is checked for secrets",
+            how="write the menu as `ip/dhcp-client`",
+        )
+    return "/".join([REST, *parts]) + question + query, "/".join(parts).lower()
+
+
+def _path_fields(menu: str) -> frozenset[str]:
+    """The fields of ``menu`` (and of the menus below it) that hold a secret under a plain name."""
+    return frozenset(
+        field
+        for known, fields in _SECRET_FIELDS.items()
+        if menu == known or menu.startswith(known + "/")
+        for field in fields
+    )
+
+
+def _shape_fields(record: dict[str, Any]) -> set[str]:
+    """Fields that hold a secret under a plain name, told by what the record looks like."""
+    fields = set()
+    if "read-access" in record and "write-access" in record:
+        fields.add("name")  # an SNMP community is named by its secret
+    if "key" in record and "value" in record:
+        fields.add("value")  # an environment variable of a container
+    return fields
+
+
+def _redacted(value: Any, extra: frozenset[str] | set[str]) -> Any:
     if isinstance(value, dict):
+        named = {*extra, *_shape_fields(value)}
         return {
-            k: (REDACTED if _SECRET_KEY.search(str(k)) or k in extra else _redacted(v, extra))
+            k: (
+                REDACTED
+                if _SECRET_KEY.search(str(k)) or _CODE_KEY.fullmatch(str(k)) or k in named
+                else _redacted(v, extra)
+            )
             for k, v in value.items()
         }
     if isinstance(value, list):
@@ -939,7 +1120,10 @@ def _expires_at(text: str | None) -> str | None:
     left = _ros_seconds(text or "")
     if not left:
         return None
-    return datetime.fromtimestamp(time.time() + left).strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        return datetime.fromtimestamp(time.time() + left).strftime("%Y-%m-%dT%H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return None  # a time beyond the calendar ("1000000w") is no expiry we can show
 
 
 def _ros_seconds(text: str) -> int | None:
@@ -973,6 +1157,44 @@ def _band_of_frequency(value: str | None) -> str | None:
     if freq is None:
         return None
     return "6GHz" if freq >= 5925 else "5GHz" if freq >= 4900 else "2.4GHz"
+
+
+def _uplink_address(
+    addresses: list[Row], iface: str | None, gateway: str | None
+) -> tuple[str, str | None] | None:
+    """(address, netmask) the router has on the uplink ``iface``. With a gateway, the address
+    whose network holds it; an address whose prefix cannot be read is taken only when it is the
+    one address there is. With no gateway (a tunnel), only a lone address is taken: a guess
+    between several could be a modem's management address."""
+    if not iface:
+        return None
+    found: list[tuple[str, str, bool | None]] = []  # (address, prefix, gateway on-link?)
+    for row in addresses:
+        if _flag(row.get("disabled")) or _flag(row.get("invalid")):
+            continue
+        if iface not in (row.get("actual-interface"), row.get("interface")):
+            continue
+        ip, _, prefix = row.get("address", "").partition("/")
+        if is_ipv4(ip):
+            found.append((ip, prefix, _on_link(row, ip, prefix, gateway)))
+    for ip, prefix, on_link in found:
+        if on_link:
+            return ip, _mask(prefix)
+    if len(found) == 1 and found[0][2] is None:
+        return found[0][0], _mask(found[0][1])
+    return None
+
+
+def _on_link(row: Row, ip: str, prefix: str, gateway: str | None) -> bool | None:
+    """Whether ``gateway`` is reachable directly from this address; None when it cannot be told
+    (no gateway, or a prefix that is not a length)."""
+    if not gateway:
+        return None
+    if row.get("network") == gateway:  # a point-to-point address names the far end
+        return True
+    if _mask(prefix) is None:
+        return None
+    return ipaddress.ip_address(gateway) in ipaddress.ip_interface(f"{ip}/{prefix}").network
 
 
 def _lan_address(addresses: list[Row], avoid: set[str]) -> tuple[str, str] | None:
