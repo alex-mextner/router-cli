@@ -55,6 +55,8 @@ def run(argv: list[str]) -> int:
                 new,
                 name=saved.name,
                 macs=saved.macs,
+                scheme=saved.scheme,
+                port=saved.port,
                 prefer="file",
                 make_default=False,
             )

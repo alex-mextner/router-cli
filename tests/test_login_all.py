@@ -206,13 +206,13 @@ def test_a_stale_entry_at_an_address_is_reported_and_not_used(
     assert credentials.entry(H_MAC).password == "secret"  # type: ignore[union-attr]
 
 
-def test_a_working_stored_login_is_skipped_unless_refresh(
+def test_a_stored_login_is_skipped_without_sending_anything_unless_refresh(
     world: World, prompts: Prompts, capsys: pytest.CaptureFixture[str]
 ) -> None:
     credentials.store(H_MAC, "huawei_hg8xxx", "root", "secret", name="gw")
     assert cli.main(["login", "--only", GATEWAY]) == 0
-    assert "the stored login still works; left as it is" in capsys.readouterr().out
-    assert prompts.asked == []
+    assert "a login is stored; no login was sent" in capsys.readouterr().out
+    assert prompts.asked == [] and world.huawei.logins == 0
     assert cli.main(["login", "--only", GATEWAY, "--refresh"]) == 0
     assert len(prompts.asked) == 1
 

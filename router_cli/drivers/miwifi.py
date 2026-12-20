@@ -689,6 +689,8 @@ def _stored_credentials(host: str) -> tuple[str, str] | None:
         return None
     if entry is None or (entry.driver and entry.driver != "miwifi"):
         return None
+    if entry.pinned_https:  # the mesh probes speak plain http: a pinned https login is not sent
+        return None
     user = entry.username or "admin"
     secret = credentials.password_for(entry.mac, "miwifi", user)
     return (user, secret) if secret else None

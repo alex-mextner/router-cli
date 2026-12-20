@@ -371,8 +371,8 @@ def _not_this_box(driver: str, host: str, transport: HttpTransport) -> Unsupport
 
 
 def _read_stored(facts: Facts, host: str) -> devices.DeviceReport | None:
-    base = normalize_base(host)
-    saved = routers.entry_for_host(base)  # the login of the router with the MAC answering there
+    saved = routers.entry_for_host(host)  # the login of the router with the MAC answering there
+    base = saved.base_for(host) if saved else normalize_base(host)
     if saved is None or not saved.driver:
         return None
     cls = drivers.get(saved.driver)

@@ -288,8 +288,11 @@ def _probe_host(args: argparse.Namespace, check: Check) -> tuple[str, tuple[str,
     try:
         base = C.resolve_host(args)
     except RouterCliError as exc:
-        check("router", "address", False, exc.what, exc.how)
-        return EXIT_NETWORK
+        # a selector that is ambiguous is a usage error (exit 2) and its candidates are the point
+        check(
+            "router", "address", False, f"{exc.what}: {exc.why}" if exc.why else exc.what, exc.how
+        )
+        return exc.exit_code
     check("router", "address", True, base)
     try:
         found = drivers.detect(_world.WORLD.transport(base, args.timeout))

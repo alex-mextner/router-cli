@@ -31,6 +31,12 @@ inventory knows it by, else its vendor and model.
                            "found_mac": "02:00:00:00:00:01", "reported": true}}}
 ```
 
+Each entry also records `scheme` (and `port`, when not the default) of the endpoint its login
+succeeded on, e.g. `"scheme": "https", "port": 8443`: the address moves, the endpoint does not.
+Every later command (and `diagnose`) uses it. **A stored https router is never asked over plain
+http**: if it does not answer, the command refuses and says so (a Basic / base64 password would
+travel in the clear); an explicit `--host http://...` is the user's own choice.
+
 0600 in a 0700 directory; the keyring option (`--store keyring`) keeps only the password out
 of the file (its item is `<driver>:<mac>:<user>`). `default` is a MAC or a name; unset, it is
 the only stored router, else the gateway's.
@@ -105,7 +111,8 @@ router login --list [--json]       the routers found: name, MAC, address, driver
 router login --list --check        ... and try each stored login once (ok / stored-but-failing)
 router login                       log into each in turn
 router login <selector>            only these (an IP, a MAC, a name, a driver, a model)
-router login --refresh             ask again even where the stored login works
+router login --check               try each stored login once; keep a working one, ask again for a rejected one
+router login --refresh             ask for a new password where one is stored (the old one is not tried first)
 router login <one> --password-stdin   one line of stdin; exactly one router
 ```
 
@@ -120,7 +127,7 @@ spends one of its three attempts). A router netprint recognises but no driver sp
 as `no driver (netprint says: …)` and skipped (an issue link is printed).
 
 For each router it says where the host and driver came from, refuses a locked login before the
-prompt, skips a stored login that still works, logs in once, stores only on success (the
+prompt, skips a router that has a login stored (no login is sent to it; `--check` tries the stored login, `--refresh` / `--password-stdin` replace it), logs in once, stores only on success (the
 MACs the router reports included), makes the gateway the default, and writes brand, model and
 name to the inventory. A Xiaomi mesh shares one admin password: after the first node it asks,
 naming each node, whether to try the same password there; each is verified before it is saved.

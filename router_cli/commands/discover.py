@@ -42,7 +42,7 @@ from .._errors import RouterCliError
 from .._vendor.netprint import MdnsService, Signals, SsdpDevice, classify
 from ..config import db_path
 from ..drivers.miwifi import TOPO_GRAPH, MiClient, MiWiFi, merge_clients, parse_mesh_nodes
-from ..http import HttpTransport, is_lan_host, normalize_base, unverified_tls_context
+from ..http import HttpTransport, is_lan_host, unverified_tls_context
 from ..inventory import Inventory, Sighting, now_iso, to_epoch
 from ..lan import mdns, netbios, netinfo, ssdp, sweep
 from ..scan import DEFAULT_PORTS, check_service, fingerprint_only_ports, scan_hosts
@@ -221,7 +221,7 @@ def _collect_miwifi(
     targets: list[tuple[str, str, str | None, tuple[str, str] | None]] = []
     for host, entry in hosts:
         user = entry.username or "admin"
-        targets.append((host, normalize_base(host), None, (entry.mac, user)))
+        targets.append((host, entry.base_for(host), None, (entry.mac, user)))
     if iface:
         for nmac in known_nodes if known_nodes is not None else _known_mesh_nodes():
             ll = link_local(nmac, iface)

@@ -463,6 +463,28 @@ def test_an_inventory_grouping_authorises_nothing(fakelan: FakeLan) -> None:
     assert target.mac == OTHER and target.entry is None  # no borrowed login
 
 
+def test_an_inventory_group_never_extends_a_stored_routers_identity(fakelan: FakeLan) -> None:
+    """HA / the inventory groups the gateway A with another device B. B answering at an address
+    must not be found as A, and A's cache entry must not be pointed at B."""
+    credentials.store(MAC, "huawei_hg8xxx", "root", "gateway-pw", name="gw")
+    with Inventory() as inv:
+        inv.record_discovery(
+            [Sighting(MAC, "192.168.0.1"), Sighting(OTHER, "192.168.0.2")], full_sweep=False
+        )
+        inv.save_fact(OTHER, "ha", {"macs": [MAC, OTHER], "name": "x"})
+        grouped = {d["mac"]: d for d in inv.devices("all")}
+    assert any(i["mac"] == MAC for d in grouped.values() for i in d["interfaces"])  # grouped
+    fakelan.add("192.168.0.2", OTHER, HuaweiFake())
+    fakelan.table["192.168.0.2"] = (OTHER, "REACHABLE")  # only B is on the LAN
+    (router,) = [r for r in routers.known_routers() if r.mac == MAC]
+    assert router.macs == (MAC,)
+    with pytest.raises(NetworkError):
+        routers.locate(router)
+    assert addresses.previous([MAC, OTHER]) is None  # nothing was cached for either
+    assert cli.main(["status", "--router", "gw"]) == 7  # not run against B with A's login
+    assert not fakelan.devices["192.168.0.2"].transport.sent  # type: ignore[union-attr]
+
+
 def test_a_password_goes_only_to_the_routers_the_user_agreed_to(
     fakelan: FakeLan, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -492,7 +514,7 @@ def test_a_password_goes_only_to_the_routers_the_user_agreed_to(
     answers = iter(["y", "n"])
     monkeypatch.setattr(getpass, "getpass", typed)
     monkeypatch.setattr(builtins, "input", lambda prompt="": next(answers))
-    assert cli.main(["login", "miwifi"]) == 0
+    assert cli.main(["login", "miwifi", "--check"]) == 0
     assert nodes[2].logins == 1  # the approved one took the shared password
     assert nodes[1].logins == 2  # the stored one failed; it asked for ITS password, not the shared
     assert sum("192.168.0.21" in a for a in asked) == 1
@@ -512,21 +534,67 @@ def test_the_final_name_is_reported(
     assert json.loads(capsys.readouterr().out)["name"] == "attic"
 
 
-def test_a_replacement_already_in_the_history_still_leaves_the_old_login_unbound(
-    fakelan: FakeLan,
-) -> None:
-    with Inventory() as inv:  # the old box AND the replacement were both seen at the address
-        inv.record_discovery([Sighting("02:00:00:00:07:07", "192.168.0.1")], full_sweep=False)
-        inv.record_discovery([Sighting(MAC, "192.168.0.1")], full_sweep=False)
-    fakelan.add("192.168.0.1", MAC, HuaweiFake())
+def _v1_huawei_entry() -> None:
     path = credentials.path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps({"routers": {"192.168.0.1": {"driver": "huawei_hg8xxx", "password": "x"}}})
     )
     path.chmod(0o600)
+
+
+def test_stale_is_decided_by_the_most_recent_sighting_only(fakelan: FakeLan) -> None:
+    """Another box was the LAST one seen at the address: the saved login is its predecessor's."""
+    with Inventory() as inv:
+        inv.record_discovery(
+            [Sighting(MAC, "192.168.0.1")], at="2026-10-01T10:00:00+00:00", full_sweep=False
+        )
+        inv.record_discovery(
+            [Sighting("02:00:00:00:07:07", "192.168.0.1")],
+            at="2026-12-01T10:00:00+00:00",
+            full_sweep=False,
+        )
+    fakelan.add("192.168.0.1", MAC, HuaweiFake())
+    _v1_huawei_entry()
     data = credentials.load_file()
     assert data["routers"] == {} and "192.168.0.1" in data["stale"]
+
+
+def test_a_box_that_held_the_address_long_ago_does_not_discard_the_login(
+    fakelan: FakeLan,
+) -> None:
+    """Another box held the address earlier, this one is the latest: not stale (it is kept and
+    never used, but it is `pending`, never discarded as the previous device's)."""
+    with Inventory() as inv:
+        inv.record_discovery(
+            [Sighting("02:00:00:00:07:07", "192.168.0.1")],
+            at="2026-09-01T10:00:00+00:00",
+            full_sweep=False,
+        )
+        inv.record_discovery(
+            [Sighting(MAC, "192.168.0.1")], at="2026-12-01T10:00:00+00:00", full_sweep=False
+        )
+    fakelan.add("192.168.0.1", MAC, HuaweiFake())
+    _v1_huawei_entry()
+    data = credentials.load_file()
+    assert data["stale"] == {} and data["routers"] == {}
+    assert "not clear whose login" in data["pending"]["192.168.0.1"]["reason"]
+    assert data["pending"]["192.168.0.1"]["password"] == "x"
+    # ambiguity does not heal: with the inventory gone the retry must not bind it to this box
+    Path(os.environ["ROUTER_CLI_DB"]).unlink()
+    routers._HEALED.clear()
+    assert routers.stored() == []
+    assert "192.168.0.1" in credentials.load_file()["pending"]
+
+
+def test_a_clean_history_binds_the_login(fakelan: FakeLan) -> None:
+    with Inventory() as inv:
+        inv.record_discovery(
+            [Sighting(MAC, "192.168.0.1")], at="2026-12-01T10:00:00+00:00", full_sweep=False
+        )
+    fakelan.add("192.168.0.1", MAC, HuaweiFake())
+    _v1_huawei_entry()
+    assert list(credentials.load_file()["routers"]) == [MAC]
 
 
 def test_a_legacy_keyring_item_under_a_driver_alias_follows_the_entry(
@@ -604,3 +672,153 @@ def test_an_unreadable_cache_timestamp_is_refreshed_not_a_crash() -> None:
 
 def test_doctor_all_with_no_router_is_refused(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["doctor", "--all", "--no-router"]) == 2
+
+
+def test_two_writers_of_the_address_cache_keep_both_sightings() -> None:
+    import threading
+
+    barrier = threading.Barrier(2)
+    names = [f"02:00:00:00:0a:{n:02x}" for n in range(40)]
+
+    def write(chunk: list[str]) -> None:
+        barrier.wait()
+        for mac in chunk:
+            addresses.remember(mac, f"192.168.0.{int(mac[-2:], 16) + 10}", "host")
+
+    threads = [threading.Thread(target=write, args=(names[i::2],)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert set(addresses.load()) == set(names)  # no lost update
+    assert not [p for p in addresses.cache_path().parent.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_doctor_with_an_ambiguous_selector_exits_2_and_lists_the_candidates(
+    fakelan: FakeLan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for n in (1, 2):
+        credentials.store(
+            f"02:00:00:00:0{n}:01",
+            "huawei_hg8xxx",
+            "root",
+            "p",
+            name=f"garage-{n}",
+            make_default=False,
+        )
+    assert cli.main(["doctor", "garage", "--json"]) == 2
+    out = json.loads(capsys.readouterr().out)
+    (row,) = [c for c in out["checks"] if c["check"] == "address"]
+    assert "garage-1" in row["detail"] and "garage-2" in row["detail"]
+
+
+def test_forget_by_an_address_that_several_logins_claim_lists_and_refuses(
+    fakelan: FakeLan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for n in (1, 2):
+        mac = f"02:00:00:00:0{n}:01"
+        credentials.store(mac, "huawei_hg8xxx", "root", "p", name=f"ont-{n}", make_default=False)
+        addresses.remember(mac, "192.168.0.9", "host")  # both were last seen at the address
+    assert cli.main(["forget", "192.168.0.9"]) == 2
+    err = capsys.readouterr().err
+    assert "matches 2 stored logins" in err and "ont-1" in err and "ont-2" in err
+    assert len(credentials.entries()) == 2  # nothing was removed
+
+
+def test_forget_by_address_removes_the_parked_entry_not_the_working_login(
+    fakelan: FakeLan,
+) -> None:
+    credentials.store(MAC, "huawei_hg8xxx", "root", "new", name="ont", make_default=False)
+    addresses.remember(MAC, "192.168.0.1", "host")  # the replacement was logged into there
+    data = credentials.load_file()
+    data["stale"]["192.168.0.1"] = {"driver": "huawei_hg8xxx", "username": "root", "password": "x"}
+    credentials.save_file(data)
+    assert cli.main(["forget", "192.168.0.1"]) == 0
+    assert credentials.load_file()["stale"] == {}
+    assert credentials.entry(MAC) is not None  # the working login survives
+
+
+def test_the_address_cache_is_created_in_a_fresh_cache_directory() -> None:
+    assert not addresses.cache_path().parent.exists()
+    addresses.remember(MAC, OLD, "host")
+    assert addresses.previous([MAC]).ip == OLD  # type: ignore[union-attr]
+
+
+# ── the endpoint a login succeeded on is remembered ──────────────────────────
+HTTPS = "https://192.168.0.1:8443"
+
+
+@pytest.fixture
+def https_router(fakelan: FakeLan, monkeypatch: pytest.MonkeyPatch) -> HuaweiFake:
+    fake = HuaweiFake()
+    fake.base_url = HTTPS
+    fakelan.add("192.168.0.1", MAC, fake)
+    monkeypatch.setattr(getpass, "getpass", lambda prompt: "secret")
+    assert cli.main(["login", "--host", HTTPS, "--driver", "huawei"]) == 0
+    fakelan.bases.clear()
+    return fake
+
+
+def test_login_stores_the_scheme_and_port_and_never_an_address(https_router: HuaweiFake) -> None:
+    entry = credentials.entry(MAC)
+    assert entry is not None and (entry.scheme, entry.port) == ("https", 8443)
+    text = credentials.path().read_text()
+    assert '"scheme": "https"' in text and "192.168.0.1" not in text
+
+
+def test_every_later_command_uses_the_stored_endpoint(
+    https_router: HuaweiFake, fakelan: FakeLan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for argv in (
+        ["status"],
+        ["status", "--router", MAC],
+        ["status", "--host", "192.168.0.1"],
+        ["uptime"],
+        ["doctor", "--json"],
+    ):
+        assert cli.main([*argv, "--json"] if argv[0] != "doctor" else argv) == 0, argv
+        capsys.readouterr()
+    assert fakelan.bases and set(fakelan.bases) == {HTTPS}  # not one plain-http base
+
+
+def test_the_endpoint_follows_the_router_to_its_new_address(
+    https_router: HuaweiFake, fakelan: FakeLan
+) -> None:
+    fakelan.move(MAC, NEW)
+    assert cli.main(["status", "--json"]) == 0
+    assert set(fakelan.bases) == {f"https://{NEW}:8443"}
+
+
+def test_a_stored_https_router_that_does_not_answer_is_refused_not_downgraded(
+    https_router: HuaweiFake, fakelan: FakeLan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fakelan.down_bases.add(HTTPS)
+    before = (https_router.logins, len(https_router.sent), len(https_router.gets))
+    assert cli.main(["status"]) == 7
+    err = capsys.readouterr().err
+    assert f"{HTTPS} did not answer" in err and "does not fall back to plain http" in err
+    assert not [b for b in fakelan.bases if b.startswith("http://")]
+    assert (https_router.logins, len(https_router.sent), len(https_router.gets)) == before
+    assert cli.main(["status", "--all"]) == 7  # nor through --all
+    assert not [b for b in fakelan.bases if b.startswith("http://")]
+
+
+def test_an_explicit_scheme_on_the_command_line_is_the_users_choice(
+    https_router: HuaweiFake, fakelan: FakeLan
+) -> None:
+    assert cli.main(["status", "--host", "http://192.168.0.1", "--json"]) == 0
+    assert fakelan.bases == ["http://192.168.0.1"]
+
+
+def test_a_relogin_without_an_endpoint_keeps_the_stored_one(https_router: HuaweiFake) -> None:
+    credentials.store(MAC, "huawei_hg8xxx", "root", "new-pw")  # e.g. a password change
+    entry = credentials.entry(MAC)
+    assert entry is not None and (entry.scheme, entry.port) == ("https", 8443)
+
+
+def test_a_mesh_probe_never_sends_an_https_pinned_login_over_http() -> None:
+    from router_cli.drivers.miwifi import _stored_credentials
+
+    credentials.store(MAC, "miwifi", "admin", "pw", scheme="https")
+    addresses.remember(MAC, OLD, "host")
+    assert _stored_credentials(OLD) is None

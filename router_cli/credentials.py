@@ -103,6 +103,18 @@ class Entry:
     reason: str = ""
     host: str = ""  # the address a pending / stale entry was saved under
     reported: bool = False
+    scheme: str = ""  # "http" / "https": what the login succeeded on ("" = never recorded: http)
+    port: int = 0  # 0 = the scheme's default
+
+    def base_for(self, ip: str) -> str:
+        """The URL of this router at ``ip``: the scheme and port its login succeeded on. The
+        address moves; the endpoint does not, and an https router is never asked over http."""
+        port = f":{self.port}" if self.port else ""
+        return f"{self.scheme or 'http'}://{ip}{port}"
+
+    @property
+    def pinned_https(self) -> bool:
+        return self.scheme == "https"
 
     def has_mac(self, mac: str) -> bool:
         return mac.lower() in {self.mac, *self.macs}
@@ -270,6 +282,8 @@ def _entry_of(mac: str, raw: Any, state: str = "ok", host: str = "") -> Entry | 
         reason=str(raw.get("reason") or ""),
         host=host,
         reported=bool(raw.get("reported")),
+        scheme=str(raw.get("scheme") or "") if raw.get("scheme") in ("http", "https") else "",
+        port=int(raw["port"]) if isinstance(raw.get("port"), int) else 0,
     )
 
 
@@ -379,18 +393,23 @@ def store(
     macs: tuple[str, ...] | list[str] = (),
     prefer: str = "file",
     make_default: bool = True,
+    scheme: str = "",
+    port: int = 0,
 ) -> tuple[str, Path]:
     """Save a router's login under its MAC; return (where the password went, the file path).
 
     ``macs`` are the other MACs it is known by; a record that already holds ``mac`` is the same
     box and is merged into this entry (its name is kept unless ``name`` is given). A MAC that
     another stored router owns is dropped from ``macs``. The default changes only when
-    ``make_default`` says so (:func:`default_id` finds one otherwise)."""
+    ``make_default`` says so (:func:`default_id` finds one otherwise). ``scheme`` / ``port`` are
+    the endpoint the login succeeded on; left out, a re-login keeps the one already stored."""
     if prefer not in ("file", "keyring"):
         raise UsageError(what=f"unknown store {prefer!r}", why="", how="use file or keyring")
     primary = normalize_mac(mac)
     with locked():
-        return _store(primary, driver, user, password, name, macs, prefer, make_default)
+        return _store(
+            primary, driver, user, password, name, macs, prefer, make_default, (scheme, port)
+        )
 
 
 def _owned_by_others(data: dict[str, Any], mine: str) -> set[str]:
@@ -403,20 +422,28 @@ def _owned_by_others(data: dict[str, Any], mine: str) -> set[str]:
     return out
 
 
-def _absorb(data: dict[str, Any], primary: str) -> tuple[list[str], str]:
+def _absorb(data: dict[str, Any], primary: str) -> tuple[list[str], Entry | None]:
     """Remove the record that already holds ``primary`` (a re-login of the same router) and
-    return its MACs and name, to be carried into the new one."""
+    return its MACs and the old entry, to be carried into the new one."""
     macs: list[str] = []
-    name = ""
+    prior: Entry | None = None
     for key, raw in list(data["routers"].items()):
         old = _entry_of(str(key), raw)
         if old and primary in old.macs:
             macs += old.macs
-            name = name or old.name
+            prior = prior or old
             del data["routers"][key]
             if data.get("default") == key:
                 data["default"] = primary
-    return macs, name
+    return macs, prior
+
+
+def _endpoint_fields(endpoint: tuple[str, int], prior: Entry | None) -> dict[str, Any]:
+    """The ``scheme`` / ``port`` of a record: the endpoint given, else the one already stored."""
+    scheme, port = endpoint if endpoint[0] else ((prior.scheme, prior.port) if prior else ("", 0))
+    if not scheme:
+        return {}
+    return {"scheme": scheme, **({"port": port} if port else {})}
 
 
 def _put_secret(driver: str, primary: str, user: str, password: str) -> str:
@@ -449,6 +476,7 @@ def _store(
     macs: tuple[str, ...] | list[str],
     prefer: str,
     make_default: bool,
+    endpoint: tuple[str, int],
 ) -> tuple[str, Path]:
     data = load_file()
     # A MAC another stored router already owns is not ours to claim on a device's say-so (a
@@ -456,15 +484,15 @@ def _store(
     # record that holds our PRIMARY MAC is the same router and is merged.
     taken = _owned_by_others(data, primary)
     mine = [primary, *(m for m in (normalize_mac(x) for x in macs) if m not in taken)]
-    merged_macs, merged_name = _absorb(data, primary)
+    merged_macs, prior = _absorb(data, primary)
     mine += merged_macs
-    kept_name = name or merged_name
     record: dict[str, Any] = {
-        "name": kept_name,
+        "name": name or (prior.name if prior else ""),
         "macs": list(dict.fromkeys(mine)),
         "driver": driver,
         "username": user,
     }
+    record.update(_endpoint_fields(endpoint, prior))
     where = "file"
     if prefer == "keyring":
         where = _put_secret(driver, primary, user, password)

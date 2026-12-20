@@ -133,28 +133,50 @@ def test_the_text_says_where_it_stored_the_password(
     assert "password stored in file" in out and "mode 0600" in out
 
 
-def test_a_stored_password_that_no_longer_works_is_asked_again_and_replaced(
+def test_a_stored_login_is_never_sent_unless_asked(
     lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
 ) -> None:
     credentials.store(MAC, "huawei_hg8xxx", "root", "older", name="ont")
-    assert cli.main([*ARGV, "--json"]) == 0
+    assert cli.main(ARGV) == 0
+    assert "a login is stored; no login was sent" in capsys.readouterr().out
+    assert prompt.asked == []
+    assert (lan.logins, lan.token_requests, len(lan.sent)) == (0, 0, 0)  # not a single login
+    assert saved() == ("huawei_hg8xxx", "root", "older")
+
+
+def test_check_tries_the_stored_login_once_and_asks_again_when_it_is_rejected(
+    lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    credentials.store(MAC, "huawei_hg8xxx", "root", "older", name="ont")
+    assert cli.main([*ARGV, "--check", "--json"]) == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out)["status"] == "stored"
     assert "the stored login is not accepted any more" in captured.err
     assert saved() == ("huawei_hg8xxx", "root", "secret")
     entry = credentials.entry(MAC)
     assert entry is not None and entry.name == "ont"  # the name the user knows it by is kept
+    assert lan.logins == 2  # the check, then the typed password
 
 
-def test_a_stored_password_that_still_works_is_left_alone(
+def test_check_leaves_a_working_stored_login_alone(
     lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
 ) -> None:
     credentials.store(MAC, "huawei_hg8xxx", "root", "secret", name="ont")
-    assert cli.main(ARGV) == 0
+    assert cli.main([*ARGV, "--check"]) == 0
     assert "the stored login still works; left as it is" in capsys.readouterr().out
     assert prompt.asked == [] and lan.logins == 1
+
+
+def test_refresh_and_stdin_replace_a_stored_login_without_trying_it_first(
+    lan: HuaweiFake, prompt: Prompt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    credentials.store(MAC, "huawei_hg8xxx", "root", "older", name="ont")
     assert cli.main([*ARGV, "--refresh"]) == 0
-    assert len(prompt.asked) == 1  # --refresh asks again
+    assert len(prompt.asked) == 1 and lan.logins == 1  # only the typed password was sent
+    credentials.store(MAC, "huawei_hg8xxx", "root", "older", name="ont")
+    monkeypatch.setattr("sys.stdin", io.StringIO("secret\n"))
+    assert cli.main([*ARGV, "--password-stdin"]) == 0
+    assert lan.logins == 2 and saved()[2] == "secret"
 
 
 @pytest.mark.parametrize(

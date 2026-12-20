@@ -23,9 +23,12 @@ itself, which would recurse) passes ``deep=False``. Failure names the steps that
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
-from collections.abc import Callable, Sequence
+import sys
+import tempfile
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -89,9 +92,37 @@ def previous(macs: Sequence[str]) -> Sighting | None:
     return next((cache[m] for m in macs if m in cache), None)
 
 
+@contextlib.contextmanager
+def _locked() -> Iterator[None]:
+    """Serialise the read-modify-write of the cache across processes (``flock`` on a sidecar
+    file), so two commands recording different routers keep both sightings."""
+    if sys.platform == "win32":
+        yield
+        return
+    import fcntl
+
+    lock = cache_path().with_name(FILENAME + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing releases the lock
+
+
 def remember(mac: str, ip: str, via: str) -> None:
     """Record that router ``mac`` is at ``ip``. Best effort: a cache that cannot be written
     costs a lookup next time, never a failure."""
+    try:
+        with _locked():
+            _write(mac, ip, via)
+    except OSError:
+        return
+
+
+def _write(mac: str, ip: str, via: str) -> None:
+    cache_path().parent.mkdir(parents=True, exist_ok=True)
     cache = load()
     old = cache.get(mac)
     now = _now()
@@ -100,13 +131,15 @@ def remember(mac: str, ip: str, via: str) -> None:
     cache[mac] = Sighting(ip, now.replace(microsecond=0).isoformat(), via)
     rows = {m: {"ip": s.ip, "seen_at": s.seen_at, "via": s.via} for m, s in sorted(cache.items())}
     path = cache_path()
-    tmp = path.with_suffix(".tmp")
+    fd, name = tempfile.mkstemp(prefix=".addresses-", suffix=".tmp", dir=path.parent)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps({"version": 1, "addresses": rows}, indent=2) + "\n")
-        os.replace(tmp, path)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"version": 1, "addresses": rows}, indent=2) + "\n")
+        os.replace(name, path)
     except OSError:
-        return
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
 
 
 def _age_s(seen_at: str, now: datetime) -> float:

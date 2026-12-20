@@ -18,7 +18,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from .. import credentials, drivers, routers
-from .._errors import ConfirmationRequired, RouterCliError, RouterError, UsageError
+from .._errors import (
+    ConfirmationRequired,
+    NetworkError,
+    RouterCliError,
+    RouterError,
+    UsageError,
+)
 from ..drivers.base import BaseDriver, WritePlan, execute
 from ..http import HttpTransport, Transport, render_requests
 from ..lan import world as _world
@@ -116,6 +122,7 @@ class _Opened:
     # (driver, where it was named): "--driver", "ROUTER_CLI_DRIVER" or "credentials.json";
     # None when auto-detection chose it
     configured: tuple[str, str] | None
+    pinned: bool = False  # the endpoint is the https one a stored login pinned
 
 
 _OPENED: list[_Opened] = []
@@ -126,11 +133,12 @@ def track(
     driver: BaseDriver,
     args: argparse.Namespace | None = None,
     configured: tuple[str, str] | None = None,
+    pinned: bool = False,
 ) -> BaseDriver:
     global _KEEP_SESSION
     if args is not None and getattr(args, "keep_session", False):
         _KEEP_SESSION = True
-    _OPENED.append(_Opened(driver, configured))
+    _OPENED.append(_Opened(driver, configured, pinned))
     return driver
 
 
@@ -241,9 +249,14 @@ def resolve_user(args: argparse.Namespace, saved: credentials.Entry | None, driv
 
 def open_driver(args: argparse.Namespace) -> BaseDriver:
     target = resolve_target(args)
-    transport = _world.WORLD.transport(target.base, float(getattr(args, "timeout", 8.0) or 8.0))
     configured = configured_driver(args, target.entry)
-    name = configured[0] if configured else detect_driver(target.base, transport)
+    try:
+        transport = _world.WORLD.transport(target.base, float(getattr(args, "timeout", 8.0) or 8.0))
+        name = configured[0] if configured else detect_driver(target.base, transport)
+    except NetworkError as exc:
+        if target.pinned:
+            raise _pinned_refusal(target.base, exc) from exc
+        raise
     cls = drivers.get(name)
     user = resolve_user(args, target.entry, name)
     mac = target.entry.mac if target.entry else ""
@@ -252,7 +265,7 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
         secret = credentials.password_for(mac, name, user) if mac else None
         return (user, secret) if secret else None
 
-    return track(cls(transport, creds), args, configured)
+    return track(cls(transport, creds), args, configured, pinned=target.pinned)
 
 
 # ── every stored router ──────────────────────────────────────────────────────
@@ -393,6 +406,8 @@ def explain_failure(error: RouterCliError) -> RouterCliError | None:
     Only an answer the driver could not use (``RouterError``) is looked into: a host that did
     not answer (``NetworkError``) is not a wrong driver, and a driver that never asked for
     anything (``NotLoggedInError``) has sent nothing worth a second look."""
+    if isinstance(error, NetworkError):
+        return _refuse_downgrade(error)
     if not isinstance(error, RouterError):
         return None
     for opened in reversed(_OPENED):
@@ -410,6 +425,26 @@ def explain_failure(error: RouterCliError) -> RouterCliError | None:
             why=f"the command failed with: {error.what}",
             how=verdict.fix,
         )
+    return None
+
+
+def _pinned_refusal(where: str, error: NetworkError) -> NetworkError:
+    """A router whose stored login pinned https that does not answer there: say so, and that
+    nothing was tried over plain http (its password would travel in the clear)."""
+    return NetworkError(
+        what=f"{where} did not answer",
+        why=f"{error.why or error.what}. The login stored for this router was made over "
+        "https, so router-cli does not fall back to plain http: its password would go in "
+        "the clear",
+        how="check the router is on and its https port; to use another endpoint log in again: "
+        "`router login <router> --host http://<ip>[:port] --refresh` (an explicit choice)",
+    )
+
+
+def _refuse_downgrade(error: NetworkError) -> NetworkError | None:
+    for opened in reversed(_OPENED):
+        if opened.pinned:
+            return _pinned_refusal(opened.driver.transport.base_url, error)
     return None
 
 

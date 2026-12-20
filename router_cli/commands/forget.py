@@ -10,7 +10,7 @@ kept as ``stale`` or ``pending`` is named by the address it was saved under.
 from __future__ import annotations
 
 from .. import addresses, credentials, routers
-from .._errors import MissingTargetError
+from .._errors import MissingTargetError, UsageError
 from ..models import is_ipv4
 from . import _common as C
 
@@ -36,24 +36,40 @@ def _pool(entries: list[credentials.Entry]) -> list[routers.Router]:
     ]
 
 
+def _claims(host: str, entries: list[credentials.Entry]) -> list[credentials.Entry]:
+    """Every entry that has to do with ``host``: saved under it, or last seen there."""
+    out = [e for e in entries if e.host == host]
+    for e in entries:
+        seen = addresses.previous(list(e.macs)) if e.state == "ok" else None
+        if seen and seen.ip == host:
+            out.append(e)
+    return out
+
+
 def _at_address(host: str, entries: list[credentials.Entry]) -> credentials.Entry:
     """The entry saved under ``host`` (stale / pending) or last seen there (the address cache);
-    nothing is sent: forgetting is local."""
-    hit = next((e for e in entries if e.host == host), None) or next(
-        (
-            e
-            for e in entries
-            if e.state == "ok" and (seen := addresses.previous(list(e.macs))) and seen.ip == host
-        ),
-        None,
-    )
-    if hit is None:
+    nothing is sent: forgetting is local. Several matches are listed and refused: an address
+    changes hands, and removing a login by it must not pick one silently."""
+    parked = [e for e in entries if e.host == host]
+    if len(parked) == 1:  # saved under exactly this address: that is what is meant
+        return parked[0]
+    hits = _claims(host, entries)
+    if not hits:
         raise MissingTargetError(
             what=f"no stored login is saved under or last seen at {host}",
             why="forget looks at what is stored here only; it does not ask the LAN who answers",
             how="name it by MAC or name: `router forget <mac|name>` (`router login --list`)",
         )
-    return hit
+    if len(hits) > 1:
+        listed = "; ".join(
+            f"{e.name or e.host or e.mac} ({e.mac or 'no MAC'}, {e.state})" for e in hits
+        )
+        raise UsageError(
+            what=f"{host} matches {len(hits)} stored logins",
+            why=f"candidates: {listed}",
+            how="name one by MAC or name: `router forget <mac|name>`",
+        )
+    return hits[0]
 
 
 def _chosen(selector: str, entries: list[credentials.Entry]) -> credentials.Entry:

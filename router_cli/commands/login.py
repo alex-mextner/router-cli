@@ -9,13 +9,16 @@ model>`` narrows it, ``--host`` names a raw address, ``--list`` only prints the 
 For each router, before anything is asked, it is looked at with GET requests only: which
 driver recognises it (a driver saved for it does not outvote what actually answers) and what
 its login says about itself (a locked or nearly locked login is refused up front, so no
-password is typed for nothing). A stored login that still works is left alone (``--refresh``
-asks again). The password is read with getpass (or one line from stdin with
-``--password-stdin``, for one router), checked by logging in ONCE, and only then written to
-``credentials.json`` (0600, in a 0700 directory) keyed by the router's MAC, with its driver,
-user and every MAC it reports. With ``--store keyring`` the password goes to the OS keyring
-instead and the file keeps only the rest. It never appears in argv, the environment or any
-output. What the login learned (MACs, brand, model, name) is written to the inventory.
+password is typed for nothing). A router that already has a login stored is left alone and NO
+login is sent to it (its GET-only look still happens; ``--check`` tries the stored login once,
+``--refresh`` or ``--password-stdin`` replaces it): a Huawei login ends the browser's admin
+session and a wrong password spends one of its three attempts. The password is read with
+getpass (or one line from stdin with ``--password-stdin``, for one router), checked by logging
+in ONCE, and only then written to ``credentials.json`` (0600, in a 0700 directory) keyed by
+the router's MAC, with its driver, user and every MAC it reports. With ``--store keyring`` the
+password goes to the OS keyring instead and the file keeps only the rest. It never appears in
+argv, the environment or any output. What the login learned (MACs, brand, model, name) is
+written to the inventory.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ import sys
 import warnings
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from .. import credentials, drivers, routers
 from .._errors import (
@@ -76,7 +80,8 @@ it at {ISSUES_URL}.
 what it does for each, in this order:
   1. looks at the router with GET requests only: which driver recognises it, and (a Huawei
      ONT) what its login says: locked, nearly locked, a login flow router-cli cannot speak
-  2. skips it when its stored login still works (--refresh asks again)
+  2. skips it when a login is stored, sending nothing (--check tries the stored login once;
+     --refresh or --password-stdin replaces it)
   3. asks for the password: hidden at the prompt, or one line of stdin with --password-stdin
      (one router; never in argv or the environment). For a Xiaomi mesh it offers the same
      password for the other nodes
@@ -137,12 +142,16 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--check",
         action="store_true",
-        help="with --list: try each stored login once (ok / stored-but-failing). One real "
+        help="try each stored login once: with --list the state is ok / stored-but-failing, "
+        "otherwise a working one is left alone and a rejected one is asked for again. One real "
         "login per router: it ends a Huawei admin session in a browser, and a wrong password "
-        "spends one of its three attempts",
+        "spends one of its three attempts. Without --check a stored login is never sent",
     )
     p.add_argument(
-        "--refresh", action="store_true", help="ask for a new password even when the stored works"
+        "--refresh",
+        action="store_true",
+        help="ask for a new password for a router that already has a login stored (nothing is "
+        "tried first)",
     )
     p.add_argument("--host", help="a raw router address (instead of looking for routers)")
     p.add_argument(
@@ -200,6 +209,14 @@ class Item:
         return (self.found[1] if self.found else "") or (self.router.model if self.router else "")
 
 
+def _stored_or_plain(entry: credentials.Entry | None, ip: str | None) -> str:
+    """Where a login to the router at ``ip`` goes: the endpoint its stored login succeeded on
+    (an https router is never asked over http), else plain http."""
+    if not ip:
+        return ""
+    return entry.base_for(ip) if entry else f"http://{ip}"
+
+
 def _item_of(c: routers.Candidate) -> Item:
     return Item(
         ip=c.ip or "",
@@ -211,7 +228,7 @@ def _item_of(c: routers.Candidate) -> Item:
         stale=c.stale,
         netprint=c.router.label or c.router.category,
         gateway="default gateway" in c.why,
-        base=f"http://{c.ip}" if c.ip else "",
+        base=_stored_or_plain(c.router.entry, c.ip),
     )
 
 
@@ -456,11 +473,20 @@ def _no_mac(item: Item) -> UsageError:
     )
 
 
-def _stored_still_works(args: argparse.Namespace, item: Item, name: str) -> bool:
-    """Whether the stored login (if any) is accepted: then the router is left as it is."""
+def _stored_login_is_enough(args: argparse.Namespace, item: Item, name: str) -> str:
+    """ "" (go on and ask for a password), ``already-stored`` (a login is stored and nothing was
+    sent: it is neither tried nor replaced) or ``already-ok`` (``--check`` tried it and it works).
+
+    A stored password is only SENT when the user asks (``--check``): a Huawei login ends the
+    browser's admin session and a wrong password spends one of its three attempts. A
+    password given on stdin, or ``--refresh``, replaces the stored one without trying it."""
     stored = item.stored
-    if not stored or args.refresh or not credentials.entry_is_for(stored, name):
-        return False
+    if not stored or args.refresh or args.password_stdin:
+        return ""
+    if not credentials.entry_is_for(stored, name) or not item.reachable:
+        return ""
+    if not args.check:
+        return "already-stored"
     try:
         _verify_stored(args, item, name, stored)
     except NotLoggedInError as exc:
@@ -468,8 +494,8 @@ def _stored_still_works(args: argparse.Namespace, item: Item, name: str) -> bool
             f"{item.ip}: the stored login is not accepted any more ({exc.what}); asking again",
             file=sys.stderr,
         )
-        return False
-    return True
+        return ""
+    return "already-ok"
 
 
 def _authenticate(
@@ -532,8 +558,9 @@ def _login(
         "driver": name,
         "user": user,
     }
-    if item.reachable and _stored_still_works(args, item, name):
-        row.update(status="already-ok", verified=True)
+    left = _stored_login_is_enough(args, item, name)
+    if left:
+        row.update(status=left, verified=left == "already-ok")
         return row
     driver = _open(args, item, name)
     note = driver.preflight()
@@ -559,6 +586,15 @@ def _own_macs(item: Item, info: Any) -> list[str]:
             file=sys.stderr,
         )
     return [m for m in macs if m not in owned]
+
+
+def _endpoint_of(item: Item, driver: Any) -> tuple[str, int]:
+    """(scheme, port) the login just succeeded on: what was asked, or the https the transport
+    upgraded to on its own (a router that redirects http to https is an https router)."""
+    asked = urlsplit(item.endpoint)
+    used = urlsplit(str(getattr(driver.transport, "base_url", "") or item.endpoint))
+    chosen = used if asked.scheme == "http" and used.scheme == "https" else asked
+    return chosen.scheme or "http", chosen.port or 0
 
 
 def _chosen_name(args: argparse.Namespace, item: Item, info: Any, cls: Any) -> str:
@@ -592,6 +628,7 @@ def _learn(
         info = driver.info()
     macs = _own_macs(item, info)
     mac = macs[0]
+    scheme, port = _endpoint_of(item, driver)
     chosen = _chosen_name(args, item, info, cls)
     where, path = credentials.store(
         mac,
@@ -604,6 +641,8 @@ def _learn(
         # An access point / mesh node is never the router the other commands should talk to;
         # logging into everything makes the gateway the default, a named router becomes it.
         make_default=not args.no_default and not cls.access_point and item.make_default,
+        scheme=scheme,
+        port=port,
     )
     with contextlib.suppress(sqlite3.Error, OSError, RouterCliError):
         routers.learn(
@@ -621,6 +660,12 @@ def _learn(
 
 # ── output ───────────────────────────────────────────────────────────────────
 def _report(row: dict[str, Any], title: str) -> None:
+    if row["status"] == "already-stored":
+        print(
+            f"{row['host']} ({row['name']}): a login is stored; no login was sent "
+            "(`--check` tries it, `--refresh` replaces it)"
+        )
+        return
     if row["status"] == "already-ok":
         print(f"{row['host']} ({row['name']}): the stored login still works; left as it is")
         return
@@ -701,7 +746,7 @@ def _process(
         try:
             row = _process_one(args, item, single, shared, _mesh_peers(args, items[n + 1 :]))
             rows.append(row)
-            if row["status"] in ("stored", "already-ok") and not args.json:
+            if row["status"] in ("stored", "already-ok", "already-stored") and not args.json:
                 _report(row, drivers.get(row["driver"]).title)
         except NoTerminal:
             raise
@@ -730,7 +775,8 @@ def _process_one(
 
 SUMMARY_LABELS = (
     ("stored", "stored"),
-    ("already working", "already-ok"),
+    ("already working (checked)", "already-ok"),
+    ("already stored (not tried)", "already-stored"),
     ("skipped (no driver)", "no-driver"),
     ("not on the LAN", "absent"),
     ("failed", "failed"),
@@ -752,7 +798,7 @@ def _print_routers(items: list[Item], args: argparse.Namespace) -> None:
 def _print_outcome(rows: list[dict[str, Any]], single: bool) -> None:
     if not single:
         _print_summary(rows)
-    if any(r["status"] in ("stored", "already-ok") for r in rows):
+    if any(r["status"] in ("stored", "already-ok", "already-stored") for r in rows):
         print("next: `router doctor` checks everything; `router status` reads the router")
 
 

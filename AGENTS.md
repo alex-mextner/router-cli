@@ -51,7 +51,7 @@ runtime dependencies.
 | `lan/` | LAN discovery without the router: `netinfo` (interfaces, this host's SMBIOS make/model and OS), `sweep` (ICMP + ARP table), `mdns`, `ssdp`, `netbios` |
 | `ha_registry.py` | read-only Home Assistant device registry facts (by MAC, announced device id, host -- also onto a private MAC --, companion-app name; merged across registry devices; areas, firmware) |
 | `commands/discover.py` | `router discover`: one sweep of the LAN into the inventory (the 5-minute timer); mesh placement (IPv6 link-local for a node on a shared address), brand-based attribution on IP conflicts, rescan of devices that came back |
-| `commands/login.py` | `router login`: with no selector every router `routers.candidates` finds (table, `--list`), else the selected / `--host` one; per router a GET-only look first (`_choose_driver`: a driver the user named is checked against the probes, one merely stored is not trusted and the contradiction is printed; `BaseDriver.preflight` refuses a locked / nearly locked / unspeakable login before the password prompt), a working stored login skipped (`--refresh`), hidden prompt or `--password-stdin` (one router), one login, store (by MAC, with the MACs `info()` reports) only on success, shared Xiaomi password offered, inventory taught |
+| `commands/login.py` | `router login`: with no selector every router `routers.candidates` finds (table, `--list`), else the selected / `--host` one; per router a GET-only look first (`_choose_driver`: a driver the user named is checked against the probes, one merely stored is not trusted and the contradiction is printed; `BaseDriver.preflight` refuses a locked / nearly locked / unspeakable login before the password prompt), a router with a stored login skipped and NO login sent to it (`--check` tries it once, `--refresh` / `--password-stdin` replace it), hidden prompt or `--password-stdin` (one router), one login, store (by MAC, with the MACs `info()` reports) only on success, shared Xiaomi password offered, inventory taught |
 | `commands/forget.py` | `router forget <router>`: removes a stored login (or a stale / pending one, by its old address); sends nothing |
 | `commands/uptime.py` | `router uptime`: the router's uptime now (`BaseDriver.uptime_s`, the cheapest read), its boot time, and the boots earlier readings of that host show (`--record` keeps this one) |
 | `commands/doctor.py` | `router doctor`: setup checks; the driver row is `_common.judge_driver` (a driver that is not the one that recognises the host is reported with its fix and never run) and `judge_gateway` (a swapped gateway: its MAC vs the inventory's history of gateway MACs, and the driver that recognises it vs the driver of the last router poll) |
@@ -111,6 +111,10 @@ runtime dependencies.
   `pending` entry is never used; a MAC a device merely reports does not take over another
   router's entry; migration marks an entry `stale` when the inventory last saw a different box
   at its address. A redirect to ANOTHER host may not name a logout/reboot/reset page.
+- **A stored login pins its endpoint.** `credentials.json` records the `scheme` / `port` the
+  login succeeded on (`Entry.base_for(ip)`); `routers.Target.base` and every command use it, and a
+  router pinned to https that does not answer is refused (`_common._pinned_refusal`), never
+  retried over http. An explicit `--host http://...` on the command line is the user's choice.
 - **Router arguments are selectors.** `--router` / the positional router of `login`, `status`,
   `devices`, `uptime`, `doctor`, `forget`: IP, MAC, name, driver, model; ambiguity is an error
   that lists the candidates, `--all` runs on every stored router.

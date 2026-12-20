@@ -160,7 +160,11 @@ def _merge(routers: list[Router], extra: Router) -> None:
     if known is None:
         routers.append(extra)
         return
-    known.macs = tuple(dict.fromkeys([*known.macs, *extra.macs]))
+    if known.entry is None:
+        known.macs = tuple(dict.fromkeys([*known.macs, *extra.macs]))
+    # else: a stored router's identity is exactly the MACs of its entry. The inventory may group
+    # other devices with it (a Home Assistant device, a nearby MAC); that is for display and
+    # naming only and must never decide which box is "the router" (lookup, cache, credentials).
     for attr in MERGED_FIELDS:
         setattr(known, attr, getattr(known, attr) or getattr(extra, attr))
     known.aliases = tuple(dict.fromkeys([*known.aliases, *extra.aliases]))
@@ -309,6 +313,7 @@ class Target:
     router: Router | None
     source: str  # --host | ROUTER_CLI_HOST | --router | credentials default | gateway
     entry: credentials.Entry | None = None  # the stored login of that router
+    pinned: bool = False  # the endpoint is the https one its login stored: never downgraded
 
     @property
     def name(self) -> str:
@@ -343,11 +348,18 @@ def _host_part(raw: str) -> str:
     )
 
 
+def _pinned(entry: credentials.Entry | None, base: str) -> bool:
+    """Whether ``base`` is the https endpoint a stored login pinned (so a failure to reach it
+    must be refused, never retried over plain http)."""
+    return bool(entry and entry.pinned_https and base.startswith("https://"))
+
+
 def raw_target(raw: str, source: str) -> Target:
     """An address the user gave: ``--host`` / ``ROUTER_CLI_HOST`` / an IP selector. Learns the
     MAC answering there (one probe), finds the stored router with it and refreshes the cache."""
     base = normalize_base(raw)
     host = _host_part(raw)
+    explicit = "://" in raw or ":" in credentials.host_key(raw).split("/", 1)[0]
     mac = _world.WORLD.mac_at(host) if is_ipv4(host) else None
     router = None
     entry = None
@@ -357,7 +369,9 @@ def raw_target(raw: str, source: str) -> Target:
         addresses.remember(entry.mac if entry else router.mac if router else mac, host, "host")
     # the login is the one stored for the MAC that answers; an inventory grouping of two
     # devices is a display matter and authorises nothing
-    return Target(base, host, mac, router, source, entry)
+    if entry and not explicit:
+        base = entry.base_for(host)  # the endpoint its login succeeded on, not a guess
+    return Target(base, host, mac, router, source, entry, pinned=_pinned(entry, base))
 
 
 def resolve(host: str | None, selector: str | None) -> Target:
@@ -414,13 +428,16 @@ def _target_by_mac(mac: str) -> Target:
 def _locate_target(router: Router, source: str) -> Target:
     located = locate(router)
     held = router.entry if router.entry and located.mac in router.entry.macs else None
+    entry = held or credentials.entry(located.mac)
+    base = entry.base_for(located.ip) if entry else f"http://{located.ip}"
     return Target(
-        base=f"http://{located.ip}",
+        base=base,
         ip=located.ip,
         mac=located.mac,
         router=router,
         source=source,
-        entry=held or credentials.entry(located.mac),
+        entry=entry,
+        pinned=_pinned(entry, base),
     )
 
 

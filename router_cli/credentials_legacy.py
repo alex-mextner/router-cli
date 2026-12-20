@@ -80,14 +80,23 @@ def _inspect(host: str, saved_driver: str) -> tuple[str, str, tuple[str, str] | 
             "cannot be verified",
         )
     if not saved_driver or _canonical(saved_driver) == found[0]:
-        other = _another_box_before(host, mac)
-        if other:
+        kind, other = _history_of(host, mac)
+        if kind == "other":
             return (
                 "stale",
                 mac,
                 found,
                 f"the inventory last saw another device at {host} ({other}), so the login saved "
                 "for it may belong to that one: it is not bound to the box answering now",
+            )
+        if kind == "unclear":
+            return (
+                "unclear",
+                mac,
+                found,
+                f"another device ({other}) held {host} before this one, so it is not clear whose "
+                f"login was saved for it; kept, not used (`router login {host}` stores one for "
+                "the box that answers)",
             )
         return "bound", mac, found, ""
     label = f"{drivers.get(found[0]).vendor} {found[1]}".strip()
@@ -99,28 +108,45 @@ def _inspect(host: str, saved_driver: str) -> tuple[str, str, tuple[str, str] | 
     )
 
 
-def _another_box_before(host: str, mac: str) -> str:
-    """The MAC the inventory saw at ``host`` when it was NOT this box (a same-family
-    replacement of the router the entry was saved for), else ''. An inventory that is missing
-    or never saw the address proves nothing."""
+def _sightings(host: str) -> list[tuple[str, str]]:
+    """(mac, last_seen) of every device the inventory ever saw at ``host`` (none when there is
+    no inventory)."""
     from .config import db_path
-    from .inventory import Inventory, _same_box
+    from .inventory import Inventory
 
     path = db_path()
     if not path.exists():
-        return ""
+        return []
     try:
         with Inventory(path) as inv:
             rows = inv.db.execute(
-                "SELECT mac FROM ip_history WHERE ip = ? "
-                "UNION SELECT mac FROM devices WHERE ip = ?",
+                "SELECT mac, last_seen FROM ip_history WHERE ip = ? "
+                "UNION SELECT mac, last_seen FROM devices WHERE ip = ? AND last_seen IS NOT NULL",
                 (host, host),
             ).fetchall()
     except (sqlite3.Error, OSError):
-        return ""
-    # any OTHER box that ever held the address means the saved login may be its: the replacement
-    # being in the history too (a discover already ran) does not make the old one go away
-    return next((str(r["mac"]) for r in rows if not _same_box(str(r["mac"]), mac)), "")
+        return []
+    return [(str(r["mac"]), str(r["last_seen"] or "")) for r in rows]
+
+
+def _history_of(host: str, mac: str) -> tuple[str, str]:
+    """What the inventory says about who held ``host``, judged by the MOST RECENT sighting only:
+    ("other", mac) the latest holder was another box (a replacement: the saved login is its
+    predecessor's), ("unclear", mac) another box held it earlier or at the same moment, so
+    nobody can say whose login this is, ("", "") nothing against the box answering now.
+    An inventory that is missing or never saw the address proves nothing."""
+    from .inventory import _same_box
+
+    seen = _sightings(host)
+    if not seen:
+        return "", ""
+    newest = max(at for _m, at in seen)
+    latest = [m for m, at in seen if at == newest]
+    strangers = [m for m, _at in seen if not _same_box(m, mac)]
+    now = [m for m in latest if m in strangers]
+    if now and len(now) == len(latest):
+        return "other", now[0]
+    return ("unclear", strangers[0]) if strangers else ("", "")
 
 
 def _unique_name(base: str, mac: str, taken: set[str]) -> str:
@@ -294,7 +320,12 @@ def _place(
             f"(`router forget {host}` removes it)",
             why,
         )
-    data["pending"][host] = _pending(rec, why, was_default)
+    row = data["pending"][host] = _pending(rec, why, was_default)
+    if verdict == "unclear":
+        # ambiguity is facts about the past, not a state that heals: never retried (a lost or
+        # rebuilt inventory must not be able to bind this password to whoever answers now)
+        row["ambiguous"] = True
+        return "pending", f"{host}: {why}; kept, never retried", why
     return "pending", f"{host}: {why}; kept as pending, retried at the next use", why
 
 
@@ -330,6 +361,8 @@ def _due(rec: dict[str, Any]) -> bool:
     """Whether a pending entry is retried now. An address that did not answer is cheap to
     ask again (one ARP probe); one that answered but could not be verified (no web server, no
     driver recognises it) is asked again every few minutes, not by every command."""
+    if rec.get("ambiguous"):
+        return False
     if str(rec.get("reason") or "").endswith("did not answer"):
         return True
     try:

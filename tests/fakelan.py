@@ -38,6 +38,7 @@ class FakeLan(World):
     gateway_ip: str = ""
     calls: list[tuple[str, str]] = field(default_factory=list)  # (kind, argument)
     bases: list[str] = field(default_factory=list)  # every base URL a transport was asked for
+    down_bases: set[str] = field(default_factory=set)  # base URLs that do not answer
 
     def add(
         self,
@@ -108,6 +109,10 @@ class FakeLan(World):
         host = urlparse(base if "://" in base else f"http://{base}").hostname or ""
         self.calls.append(("transport", host))
         self.bases.append(base)
+        if base in self.down_bases:
+            raise NetworkError(
+                what=f"could not reach {base}", why="timed out", how="check the cable"
+            )
         device = self.devices.get(host)
         if device is None or not device.alive or device.transport is None:
             raise NetworkError(
