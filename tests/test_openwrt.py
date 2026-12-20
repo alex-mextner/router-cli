@@ -7,11 +7,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fakelan import MiNode
 from helpers import FIXTURES, UbusFake, creds
+from openwrt_fakes import PagesHost, http_error, luci_login_required
+from tp_link_fakes import LuciFake
 
-from router_cli._errors import NotLoggedInError
+from router_cli._errors import NetworkError, NotLoggedInError
 from router_cli.drivers import detect
-from router_cli.drivers.openwrt import OpenWrt
+from router_cli.drivers.openwrt import LUCI_LOGIN_PATH, OpenWrt
 from router_cli.models import PortForward
 
 DATA: dict[str, Any] = json.loads((FIXTURES / "openwrt" / "ubus.json").read_text())
@@ -49,30 +52,123 @@ def test_detect() -> None:
     assert detect(UbusFake({})) == ("openwrt", "OpenWrt")
 
 
-class _Root:
-    base_url = "http://192.0.2.1"
-
-    def __init__(self, text: str) -> None:
-        self.text = text
-
-    def get(self, path: str) -> str:
-        return self.text
-
-    def send(self, request: object) -> str:
-        raise AssertionError("a probe is GET-only")
+MINIMAL_LOGIN = (FIXTURES / "openwrt" / "luci_login_minimal.html").read_text()
+STUB = "<html><body>Loading...</body></html>"  # no LuCI marker at all
+FORM = (
+    '<form method="post"><input type="text" name="luci_username">'
+    '<input type="password" name="luci_password"></form>'
+)
+SPLIT_FORMS = '<form><input name="luci_username"></form><form><input name="luci_password"></form>'
+LOGIN = LUCI_LOGIN_PATH
 
 
 @pytest.mark.parametrize(
-    ("page", "claimed"),
+    ("pages", "claimed", "asked"),
     [
-        ('<link href="/luci-static/bootstrap/cascade.css">', True),
-        ("<title>gw - LuCI</title>", False),  # a title is not evidence: anyone can write one
-        ("<!-- the encrypted-LuCI web UI shell -->", False),  # the word alone is not LuCI
-        ("<html>router</html>", False),
+        # the stock page: LuCI's own URLs on `/`, no second request
+        ({"/": '<link href="/luci-static/bootstrap/cascade.css">'}, True, ["/"]),
+        ({"/": '<meta http-equiv="refresh" content="0; URL=cgi-bin/luci/">'}, True, ["/"]),
+        # `/` redirected (the transport followed it) to a minimal theme's login page
+        ({"/": MINIMAL_LOGIN}, True, ["/"]),
+        # ... or to LuCI's 403 challenge, which is what a real LuCI answers with
+        ({"/": luci_login_required()}, True, ["/"]),
+        # a landing page with no marker: LuCI's login behind it is a minimal theme / a 403
+        ({"/": STUB, LOGIN: MINIMAL_LOGIN}, True, ["/", LOGIN]),
+        ({"/": STUB, LOGIN: FORM}, True, ["/", LOGIN]),
+        ({"/": STUB, LOGIN: luci_login_required()}, True, ["/", LOGIN]),
+        # a landing page that is an HTTP error does not stop the second look
+        ({LOGIN: luci_login_required()}, True, ["/", LOGIN]),
+        ({LOGIN: MINIMAL_LOGIN}, True, ["/", LOGIN]),
+        # (unquoted attributes, what a minifier writes, are still a form)
+        ({"/": STUB, LOGIN: FORM.replace('"', "")}, True, ["/", LOGIN]),
+        # a title or a comment is not evidence: anyone can write one
+        ({"/": "<title>gw - LuCI</title>"}, False, ["/", LOGIN]),
+        ({"/": "<!-- the encrypted-LuCI web UI shell -->"}, False, ["/", LOGIN]),
+        ({"/": "<title>gw - LuCI</title><p>LuCI</p>", LOGIN: "<h1>LuCI</h1>"}, False, None),
+        ({"/": STUB}, False, ["/", LOGIN]),
+        # a 403 is LuCI's only with LuCI's own header; the header on another status is not
+        ({"/": STUB, LOGIN: http_error(LOGIN, 403)}, False, None),
+        (
+            {"/": STUB, LOGIN: http_error(LOGIN, 403, (("X-LuCI-Login-Required", "no"),))},
+            False,
+            None,
+        ),
+        (
+            {"/": STUB, LOGIN: http_error(LOGIN, 401, (("X-LuCI-Login-Required", "yes"),))},
+            False,
+            None,
+        ),
+        # one field, the names as text / script / data-name / a comment, or one in each of
+        # two forms: not LuCI's login form
+        ({"/": STUB, LOGIN: '<form><input name="luci_username"></form>'}, False, None),
+        ({"/": STUB, LOGIN: '<form><input name="luci_password"></form>'}, False, None),
+        ({"/": STUB, LOGIN: "<p>luci_username luci_password</p>"}, False, None),
+        (
+            {"/": STUB, LOGIN: "<script>f('luci_username'); g('luci_password');</script>"},
+            False,
+            None,
+        ),
+        ({"/": STUB, LOGIN: FORM.replace(' name="', ' data-name="')}, False, None),
+        ({"/": STUB, LOGIN: f"<!-- {FORM} -->"}, False, None),
+        ({"/": STUB, LOGIN: SPLIT_FORMS}, False, None),
     ],
 )
-def test_probe_wants_luci_s_own_urls(page: str, claimed: bool) -> None:
-    assert (OpenWrt.probe(_Root(page)) == "OpenWrt") is claimed
+def test_probe_wants_luci_s_own_evidence(
+    pages: dict[str, str | Exception], claimed: bool, asked: list[str] | None
+) -> None:
+    host = PagesHost(pages)
+    assert (OpenWrt.probe(host) == "OpenWrt") is claimed
+    if asked is not None:
+        assert host.asked == asked
+
+
+def test_a_minimal_theme_login_is_detected_as_openwrt() -> None:
+    host = PagesHost({"/": STUB, LOGIN: MINIMAL_LOGIN})
+    assert detect(host) == ("openwrt", "OpenWrt")
+    assert host.asked.count("/") == host.asked.count(LOGIN) == 1  # one GET per page
+
+
+def test_a_luci_login_challenge_is_detected_as_openwrt() -> None:
+    assert detect(PagesHost({"/": STUB, LOGIN: luci_login_required()})) == ("openwrt", "OpenWrt")
+
+
+def test_a_second_probe_that_cannot_connect_is_no_claim_but_a_first_one_is_unreachable() -> None:
+    down = NetworkError(what="could not reach http://192.0.2.1", why="timed out")
+    assert OpenWrt.probe(PagesHost({"/": STUB, LOGIN: down})) is None
+    with pytest.raises(NetworkError):
+        OpenWrt.probe(PagesHost({"/": down}))
+
+
+@pytest.mark.parametrize(
+    "tp_link_landing",
+    [
+        (FIXTURES / "tp_link" / "index.html").read_text(),
+        (FIXTURES / "tp_link" / "root_redirect.html").read_text(),
+    ],
+    ids=["encrypted-LuCI shell", "legacy redirect stub"],
+)
+def test_tp_link_pages_are_not_claimed_even_with_a_second_probe(tp_link_landing: str) -> None:
+    # TP-Link serves its own login at the second path too (what a real box does)
+    host = PagesHost({"/": tp_link_landing, LOGIN: tp_link_landing})
+    assert OpenWrt.probe(host) is None
+    assert OpenWrt.probe(LuciFake()) is None
+
+
+@pytest.mark.parametrize(
+    "init_info",
+    sorted((FIXTURES / "miwifi" / "mesh").glob("*/xqsystem_init_info.json")),
+    ids=lambda p: p.parent.name,
+)
+def test_a_xiaomi_node_is_not_claimed(init_info: Path) -> None:
+    text = init_info.read_text()
+    assert OpenWrt.probe(PagesHost({"/": text, LOGIN: text})) is None
+    # MiWiFi sends `/cgi-bin/luci/` on to its own `/web` UI: its page names LuCI, not its form
+    xiaomi_login = '<html><a href="/cgi-bin/luci/web">Mi router</a> <!-- LuCI --></html>'
+    assert OpenWrt.probe(PagesHost({"/": text, LOGIN: xiaomi_login})) is None
+
+
+def test_a_xiaomi_node_that_answers_every_path_with_its_api_is_not_claimed() -> None:
+    assert OpenWrt.probe(MiNode("192.0.2.20", "02:00:00:00:00:20")) is None
 
 
 def test_status() -> None:

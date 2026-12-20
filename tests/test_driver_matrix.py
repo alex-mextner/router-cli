@@ -19,6 +19,7 @@ from helpers import UbeeFake, UbusFake
 from huawei_fakes import HuaweiFake
 from keenetic_fakes import KeeneticFake
 from mikrotik_fakes import RouterOSFake
+from openwrt_fakes import PagesHost, luci_login_required
 from tp_link_fakes import LegacyFake, LuciFake
 
 from router_cli import drivers
@@ -65,6 +66,23 @@ FAMILIES: list[tuple[str, str, Callable[[], Transport]]] = [
     ("miwifi", "xiaomi", lambda: MiNode("192.0.2.20", "02:00:00:00:00:20")),
     ("huawei_hg8xxx", "huawei", lambda: HuaweiFake()),
     ("openwrt", "openwrt", lambda: UbusFake({})),
+    (
+        "openwrt",
+        "openwrt minimal theme",
+        lambda: PagesHost(
+            {
+                "/": "<html><body>Loading...</body></html>",
+                "/cgi-bin/luci/": (FIXTURES / "openwrt" / "luci_login_minimal.html").read_text(),
+            }
+        ),
+    ),
+    (
+        "openwrt",
+        "openwrt login challenge",
+        lambda: PagesHost(
+            {"/": "<html><body>Loading...</body></html>", "/cgi-bin/luci/": luci_login_required()}
+        ),
+    ),
     ("tp_link", "tp-link modern", lambda: LuciFake()),
     ("tp_link", "tp-link legacy", lambda: LegacyFake()),
     ("mikrotik", "mikrotik", lambda: RouterOSFake()),
@@ -128,6 +146,7 @@ LANDING = {
     "miwifi/mesh/child_ap/xqsystem_init_info.json": "miwifi",
     "miwifi/mesh/root_ap/xqsystem_init_info.json": "miwifi",
     "miwifi/mesh/router_mode/xqsystem_init_info.json": "miwifi",
+    "openwrt/luci_login_minimal.html": "openwrt",
     "tp_link/index.html": "tp_link",
     "tp_link/legacy/root.html": "tp_link",
     "ubee/RootDevice.xml": "ubee_evw32c",
