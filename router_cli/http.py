@@ -30,20 +30,43 @@ DRY RUN
 HTTPS ON THE LAN
     Some routers (Xiaomi) answer ``http://`` with a redirect to ``https://`` on the same
     address and a self-signed certificate. ``HttpTransport`` follows exactly that upgrade
-    (same host, http -> https; a POST is re-sent, not turned into a GET) and from then on
-    talks HTTPS to that host. Certificates of PRIVATE / link-local addresses are not verified
-    (there is no CA for a router's LAN address); any other host is verified as usual.
+    (same host, http -> https) and from then on talks HTTPS to that host. A GET is replayed on
+    the new base; a request with a body is NOT (the password it carries would be sent again on a
+    redirect's say-so) unless the driver marked it ``replay_on_upgrade``: it fails with a
+    ``NetworkError`` naming the ``https://`` address. Only a plain GET/HEAD with no body and no
+    driver header is replayed unmarked: a header may carry a credential (``Authorization``) or a
+    session path token (``Referer``), a body a password, a non-GET a write. A ``same_origin_only``
+    request is never upgraded. An upgrade is accepted only from a chain that never left the
+    router's own origin. Certificates
+    of PRIVATE / link-local addresses are not verified (there is no CA for a router's LAN
+    address); any other host is verified as usual.
+
+REDIRECTS TO ANOTHER ORIGIN
+    An origin is scheme + host + PORT. A redirect to another origin (and every later hop of that
+    chain, even one that returns to the router's origin) is followed STATELESS: a plain GET
+    carrying only the User-Agent. No ``Authorization``, ``Referer``, cookie or other driver
+    header goes along, and nothing the other origin sets is stored. A request marked
+    ``same_origin_only`` refuses such a redirect instead (a driver that takes the answer for the
+    router's own must not read another origin's). From an unverified LAN HTTPS connection a
+    redirect to a non-LAN HTTPS host is refused: the exemption is for LAN addresses only.
 
 SESSION COOKIES (opt-in)
     Most supported firmware keeps its session elsewhere (the Ubee: nothing, the session is
     global; OpenWrt: the ubus session id in the body; Xiaomi: a token in the URL). A driver
     whose firmware keys its session on a cookie (Huawei ONTs) sets ``HttpTransport.cookies``
     to a ``CookieJar``; from then on every answer's Set-Cookie is kept and sent back. Left at
-    ``None`` (the default) no cookie is ever stored or sent. ``HttpRequest.headers`` adds
-    plain request headers (a Referer the firmware checks, a REST API's Basic ``Authorization``);
-    they never appear in dry-run output, so nothing there may be shown by ``to_dict`` or
-    ``render_requests``, and an ``Authorization`` header is dropped on a redirect to another
-    origin.
+    ``None`` (the default) no cookie is ever stored or sent. The jar is bound to the origin the
+    transport talks to (scheme, host and port): it is neither read nor written for any other
+    origin, and an http -> https upgrade empties it. ``HttpRequest.headers`` adds plain request
+    headers (a Referer the firmware checks, a REST API's Basic ``Authorization``); they never
+    appear in dry-run output, so nothing there may be shown by ``to_dict`` or
+    ``render_requests``, and none of them follows a redirect to another origin.
+
+ERROR TEXT
+    A URL in an error message goes through :func:`redact_url`: the query string and the known
+    session segments (``;stok=...``, TP-Link's legacy path token, long hex segments) are cut out,
+    whatever driver asked. ``HttpRequest.keep_error_body`` makes the body of an HTTP error answer
+    available as ``HttpStatusError.body`` (a SOAP fault sent with HTTP 500); it is empty otherwise.
 """
 
 from __future__ import annotations
@@ -81,6 +104,24 @@ DANGEROUS_PATH_WORDS = (
 
 REDACTED = "<redacted>"
 
+# What an HTTP error answer may hand a driver (``HttpRequest.keep_error_body``).
+ERROR_BODY_LIMIT = 256 * 1024
+
+_SESSION_SEGMENT = re.compile(
+    r";stok=[^/?#;\s]*|/[A-Za-z]{16}(?=/userRpm/)|/[0-9A-Fa-f]{24,}(?=[/?#\s]|$)"
+)
+_QUERY = re.compile(r"(?<=\S)\?[^\s'\"<>]+")
+
+
+def redact_url(text: str) -> str:
+    """``text`` (a URL, a path, or a message that quotes one) without the parts that can carry a
+    session: the query string and the known token path segments."""
+
+    def segment(match: re.Match[str]) -> str:
+        return ";stok=<session>" if match.group(0).startswith(";") else "/<session>"
+
+    return _SESSION_SEGMENT.sub(segment, _QUERY.sub("?" + REDACTED, text))
+
 
 class HttpStatusError(RouterError):
     """The router answered with an HTTP error status, and the answer carried headers a driver
@@ -94,9 +135,12 @@ class HttpStatusError(RouterError):
         how: str,
         status: int,
         headers: tuple[tuple[str, str], ...] = (),
+        body: str = "",
     ) -> None:
         super().__init__(what, why, how)
         self.status = status
+        # only when the request asked (``keep_error_body``); never shown in the error text
+        self.body = body
         # header names lower-cased; repeated headers (Set-Cookie, WWW-Authenticate) kept
         self.headers = tuple((name.lower(), value) for name, value in headers)
 
@@ -120,6 +164,13 @@ class HttpRequest:
     secret_fields: frozenset[str] = frozenset()
     note: str = ""
     headers: tuple[tuple[str, str], ...] = ()
+    # A request with a body that a same-host http -> https redirect may re-send as it is.
+    # Off by default: a login POST carries the password.
+    replay_on_upgrade: bool = False
+    # Refuse (rather than follow, stateless) a redirect to another origin.
+    same_origin_only: bool = False
+    # Keep the body of an HTTP error answer on ``HttpStatusError.body`` (a SOAP fault).
+    keep_error_body: bool = False
 
     @property
     def content_type(self) -> str:
@@ -203,16 +254,35 @@ def check_path(path: str, allow_logout: bool = False) -> None:
     ``allow_logout`` (only for ``kind="logout"`` requests) lets "logout" through; every
     other word stays refused.
     """
-    bare = urllib.parse.urlsplit(path).path.lower()
+    bare = _guarded_text(path)
     for word in DANGEROUS_PATH_WORDS:
         if allow_logout and word == "logout":
             continue
         if word in bare:
             raise SafetyError(
-                what=f"refusing to request {path!r}",
+                what=f"refusing to request {redact_url(path)!r}",
                 why=f"paths containing {word!r} can change router state on a plain GET",
                 how="router-cli never fetches logout/reboot/reset/restore/upgrade/backup pages",
             )
+
+
+def _authority(url: str) -> str:
+    """``scheme://host:port`` of a URL, for error text (never the path, a query or userinfo)."""
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+
+
+def _guarded_text(path: str) -> str:
+    """What the path guard matches: the path without query or fragment, percent-decoded until it
+    stops changing (a gateway decodes ``/lo%67out.asp``), lower-cased. Not run through ``urlsplit``:
+    ``//logout.asp`` would read as a host there."""
+    text = path.split("#", 1)[0].split("?", 1)[0]
+    for _ in range(16):
+        decoded = urllib.parse.unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text.lower()
 
 
 def normalize_base(host: str) -> str:
@@ -228,15 +298,81 @@ def _header_pairs(exc: urllib.error.HTTPError) -> tuple[tuple[str, str], ...]:
     return tuple(exc.headers.items()) if exc.headers is not None else ()
 
 
+def _error_body(exc: urllib.error.HTTPError, keep: bool) -> str:
+    """The error answer's body when asked for; the answer is closed either way."""
+    try:
+        raw = exc.read(ERROR_BODY_LIMIT) if keep else b""
+    except (OSError, HTTPException):  # a gateway that hangs up in the middle of the fault
+        raw = b""
+    finally:
+        exc.close()
+    return raw.decode("utf-8", errors="replace")
+
+
 class _UpgradeToHttps(Exception):
     def __init__(self, url: str) -> None:
         super().__init__(url)
         self.url = url
 
 
+Origin = tuple[str, str, int]
+
+
+def _origin(url: str) -> Origin:
+    """(scheme, host, port) of a URL, the default port filled in."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:  # an out-of-range port: an origin of its own that never matches
+        port = -1
+    # an IPv6 scope id (``fe80::1%LAN0``) is an interface NAME: its case matters
+    address, percent, zone = (parts.hostname or "").partition("%")
+    return (
+        scheme,
+        address.lower() + percent + zone,
+        port or {"http": 80, "https": 443}.get(scheme, 0),
+    )
+
+
+@dataclass
+class _Chain:
+    """What one request (with its redirects) may carry. ``home`` is the origin the request was
+    addressed to; once any hop has left it the chain is ``left`` for good: a later hop that
+    happens to return to ``home`` is still stateless."""
+
+    home: Origin | None = None
+    left: bool = False
+    same_origin_only: bool = False
+    unverified_tls: bool = False  # the connection skips certificate checks (a LAN address)
+
+    def permits_state(self, url: str) -> bool:
+        return not self.left and self.home is not None and _origin(url) == self.home
+
+
 class _RedirectHandler(urllib.request.HTTPRedirectHandler):
     """Follow redirects as urllib does, except a same-host http -> https upgrade, which the
-    transport handles itself (switching its base URL; re-sending a POST as a POST)."""
+    transport handles itself (switching its base URL), and that a hop to another origin carries
+    nothing of the original request but the User-Agent."""
+
+    def __init__(self, chain: _Chain | None = None) -> None:
+        self.chain = chain if chain is not None else _Chain()
+
+    def http_error_302(
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any
+    ) -> Any:
+        location = headers.get("location") or headers.get("uri") or ""
+        try:
+            urllib.parse.urlparse(location)  # urllib parses it first, and raises a bare ValueError
+        except ValueError:  # an unmatched bracket in the authority: ``http://[fe80::1/``
+            raise NetworkError(
+                what=f"{_authority(req.full_url)} sent a malformed redirect",
+                why="the address it names is not a valid URL",
+                how="use the router's own address (`--host`)",
+            ) from None
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(
         self,
@@ -248,18 +384,69 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
-        if old.hostname != new.hostname:
-            # a host that sends us to ANOTHER host (a LAN peer probed during login discovery
-            # pointing at the gateway) may not make us GET a logout / reboot / reset page there
-            check_path(new.path)
+        if self.chain.home is None:
+            self.chain.home = _origin(req.full_url)
         if old.scheme == "http" and new.scheme == "https" and old.hostname == new.hostname:
-            raise _UpgradeToHttps(newurl)
+            raise _UpgradeToHttps(newurl)  # the transport decides; ``chain.left`` tells it how
+        if _origin(newurl) != _origin(req.full_url) or self.chain.left:
+            # a host (or another port of it) that sends us elsewhere (a LAN peer probed during
+            # login discovery pointing at the gateway) may not make us GET a logout / reboot /
+            # reset page there, nor may that host's own redirects once we are on it
+            check_path(new.path)
+        if _origin(newurl) != self.chain.home:
+            self._refuse_foreign(old, new)
+            self.chain.left = True
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if redirected is not None and (old.scheme, old.netloc) != (new.scheme, new.netloc):
-            # urllib copies every header to the new request; a router's Basic credentials must
-            # not follow a redirect to another host, port or (downgrade) scheme
-            redirected.remove_header("Authorization")
+        if redirected is not None and self.chain.left:
+            # urllib copies every header to the new request (Authorization, a Referer carrying a
+            # path token, a driver's session header): none of them may follow a redirect to
+            # another host, port or scheme, nor any hop after one
+            redirected.headers = {
+                name: value
+                for name, value in redirected.headers.items()
+                if name.lower() == "user-agent"
+            }
+            redirected.unredirected_hdrs.clear()
         return redirected
+
+    def _refuse_foreign(self, old: urllib.parse.SplitResult, new: urllib.parse.SplitResult) -> None:
+        shown = _authority(old.geturl())
+        if self.chain.same_origin_only:
+            raise NetworkError(
+                what=f"{shown} redirected to {new.hostname}",
+                why="a redirect to another origin is not followed for this request",
+                how="use the router's own address (`--host`)",
+            )
+        # urllib dials the percent-DECODED host name: judge that one
+        dialed = urllib.parse.unquote(new.hostname or "")
+        if self.chain.unverified_tls and new.scheme == "https" and not is_lan_host(dialed):
+            raise NetworkError(
+                what=f"{shown} redirected to {new.hostname}",
+                why="that is not a LAN address, and this connection does not check certificates",
+                how="use the router's own address (`--host`)",
+            )
+
+
+class _OriginCookies(urllib.request.HTTPCookieProcessor):
+    """The cookie jar, for the origin the request was addressed to and nowhere else: not another
+    port, not another scheme, not a hop after the chain left that origin."""
+
+    def __init__(self, jar: CookieJar, chain: _Chain) -> None:
+        super().__init__(jar)
+        self.chain = chain
+
+    def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        if self.chain.permits_state(request.full_url):
+            return super().http_request(request)
+        return request
+
+    def http_response(self, request: urllib.request.Request, response: Any) -> Any:
+        if self.chain.permits_state(request.full_url):
+            return super().http_response(request, response)
+        return response
+
+    https_request = http_request
+    https_response = http_response
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -280,10 +467,17 @@ def is_lan_host(host: str | None) -> bool:
     text = (host or "").strip("[]").lower()
     if text.endswith((".local", ".lan", ".home.arpa")):
         return True
+    address, _, zone = text.partition("%")
+    if zone and ":" not in address:  # a scope id belongs to an IPv6 literal only
+        return False
     try:
-        ip = ipaddress.ip_address(text.split("%")[0])
+        ip = ipaddress.ip_address(address)
     except ValueError:
         return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = (
+            ip.ipv4_mapped
+        )  # judged as the IPv4 address it is (older Pythons call all of it private)
     return ip.is_private or ip.is_link_local or ip.is_loopback
 
 
@@ -330,7 +524,7 @@ class HttpTransport:
             check_path(request.path, allow_logout=request.kind == "logout")
         if request.kind == "write" and not self.allow_writes:
             raise SafetyError(
-                what=f"refusing to send a write to {request.path}",
+                what=f"refusing to send a write to {redact_url(request.path)}",
                 why="this transport was opened read-only",
                 how="this is a bug in router-cli: writes must go through the write plan",
             )
@@ -350,41 +544,71 @@ class HttpTransport:
             req.add_header(name, value)
         return req
 
-    def _opener(self, url: str) -> urllib.request.OpenerDirector:
+    def _opener(self, url: str, chain: _Chain) -> urllib.request.OpenerDirector:
         # With a forced Host header a redirect would name that host (``https://localhost/``):
         # never followed, it surfaces as an HTTP error instead.
         handlers: list[urllib.request.BaseHandler] = [
-            _NoRedirectHandler() if self.host_header else _RedirectHandler()
+            _NoRedirectHandler() if self.host_header else _RedirectHandler(chain)
         ]
         ctx = lan_tls_context(url)
         if ctx is not None:
+            chain.unverified_tls = True
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         if self.cookies is not None:
-            handlers.append(urllib.request.HTTPCookieProcessor(self.cookies))
+            handlers.append(_OriginCookies(self.cookies, chain))
         return urllib.request.build_opener(*handlers)
 
-    def _upgrade_base(self, exc: _UpgradeToHttps, url: str, upgraded: bool) -> str:
+    def _upgrade_base(
+        self, exc: _UpgradeToHttps, url: str, request: HttpRequest, upgraded: bool, left: bool
+    ) -> str:
         """The HTTPS base URL a same-host http -> https redirect names. Only the request's own
-        upgrade on its own host is replayed; a chain that left the host, or that went https ->
-        http -> https, must not re-send the original request (and its headers)."""
+        upgrade on its own host is replayed, and only a request that carries no body (or that the
+        driver marked); a chain that left the host or origin, or that went https -> http -> https,
+        must not re-send the original request (and its headers)."""
         if upgraded:
             raise NetworkError(
-                what=f"{self.base_url} keeps redirecting to HTTPS", why=exc.url, how=""
+                what=f"{self.base_url} keeps redirecting to HTTPS", why=redact_url(exc.url), how=""
             ) from None
         parts = urllib.parse.urlsplit(exc.url)
         origin = urllib.parse.urlsplit(url)
-        if parts.hostname != origin.hostname or origin.scheme != "http":
+        if parts.hostname != origin.hostname or origin.scheme != "http" or left:
             raise NetworkError(
                 what=f"{self.base_url} redirected to {parts.hostname}",
                 why="a redirect to another host is not followed",
                 how="use the router's own address (`--host`)",
             ) from None
-        return f"https://{parts.netloc}"
+        try:
+            port = parts.port
+        except ValueError:
+            raise NetworkError(
+                what=f"{self.base_url} redirected to HTTPS",
+                why="the redirect names an invalid port",
+                how="use the router's own address (`--host`)",
+            ) from None
+        # built from the host we dialled and the validated port, never from the Location's text
+        host = origin.hostname or ""
+        authority = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
+        carries_state = (
+            request.method not in ("GET", "HEAD") or bool(request.body()) or bool(request.headers)
+        )
+        if request.same_origin_only or (carries_state and not request.replay_on_upgrade):
+            raise NetworkError(
+                what=f"{self.base_url} answered {request.method} {redact_url(request.path)} "
+                "with a redirect to HTTPS",
+                why=(
+                    "this request is not sent to another origin"
+                    if request.same_origin_only
+                    else "the request carries credentials or changes state and was not re-sent"
+                ),
+                how=f"use the router's https:// address (`--host https://{authority}`)",
+            ) from None
+        return f"https://{authority}"
 
     def _do(self, request: HttpRequest, upgraded: bool = False) -> str:
         url = self.base_url + request.path
         req = self._urllib_request(request, url)
-        opener = self._opener(url)
+        chain = _Chain(home=_origin(url), same_origin_only=request.same_origin_only)
+        opener = self._opener(url, chain)
         try:
             # codeql[py/full-ssrf]
             # Justified: talking to the router the user named (--host / credentials.json) is
@@ -393,22 +617,25 @@ class HttpTransport:
             with opener.open(req, timeout=self.timeout) as response:
                 raw: bytes = response.read()
         except _UpgradeToHttps as exc:
-            self.base_url = self._upgrade_base(exc, url, upgraded)
+            self.base_url = self._upgrade_base(exc, url, request, upgraded, chain.left)
+            if self.cookies is not None:
+                self.cookies.clear()  # set over http: not the https origin's
             return self._do(request, upgraded=True)
         except urllib.error.HTTPError as exc:
             raise HttpStatusError(
-                what=f"{request.method} {url} answered HTTP {exc.code}",
-                why=str(exc.reason),
+                what=f"{request.method} {redact_url(url)} answered HTTP {exc.code}",
+                why=redact_url(str(exc.reason)),
                 how="check the host and driver (`router detect`)",
                 status=exc.code,
                 headers=_header_pairs(exc),
+                body=_error_body(exc, request.keep_error_body),
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError, HTTPException) as exc:
             # a gateway that drops the connection mid-answer is unreachable, not a traceback
             reason = getattr(exc, "reason", exc)
             raise NetworkError(
                 what=f"could not reach {self.base_url}",
-                why=str(reason),
+                why=redact_url(str(reason)),
                 how="check the router address (`--host`) and that this machine is on its LAN",
             ) from exc
         if request.kind == "write":
