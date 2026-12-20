@@ -13,6 +13,7 @@ from ..http import HttpRequest, Transport
 from .base import BaseDriver, Capability
 from .huawei_hg8xxx import HuaweiHG8xxx
 from .mikrotik import MikroTik
+from .keenetic import Keenetic
 from .miwifi import MiWiFi
 from .openwrt import OpenWrt
 from .tp_link import TpLink
@@ -31,6 +32,8 @@ DRIVERS: dict[str, type[BaseDriver]] = {
     # RouterOS answers `/` with its own WebFig page, not LuCI: no overlap, but still before
     # OpenWrt's loose match
     MikroTik.name: MikroTik,
+    # before OpenWrt: its probe is one GET /auth that only a Keenetic answers with X-NDM-Realm
+    Keenetic.name: Keenetic,
     OpenWrt.name: OpenWrt,
 }
 
@@ -55,6 +58,10 @@ ALIASES: dict[str, str] = {
     "routeros": "mikrotik",
     "ros": "mikrotik",
     "mikrotik-routeros": "mikrotik",
+    "zyxel": "keenetic",
+    "zyxel-keenetic": "keenetic",
+    "ndms": "keenetic",
+    "netcraze": "keenetic",
 }
 
 

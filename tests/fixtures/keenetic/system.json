@@ -1,0 +1,8 @@
+{
+  "hostname": "Keenetic-Test",
+  "domainname": "WORKGROUP",
+  "cpuload": 3,
+  "memory": "51200/131072",
+  "swap": "0/0",
+  "uptime": "123456"
+}

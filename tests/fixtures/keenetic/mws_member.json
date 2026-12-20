@@ -1,0 +1,5 @@
+[
+  {"mac": "02:00:00:00:30:01", "cid": "00000000-0000-4000-8000-000000000001",
+   "model": "Test Extender (KN-0001)", "ip": "192.168.0.2", "mode": "extender",
+   "hw_id": "KN-0001", "known-host": "Test Extender", "fw": "5.0.12"}
+]

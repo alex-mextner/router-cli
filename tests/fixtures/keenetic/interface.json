@@ -1,0 +1,42 @@
+{
+  "Bridge0": {
+    "id": "Bridge0", "index": 0, "interface-name": "Bridge0", "type": "Bridge",
+    "description": "Home network", "link": "up", "connected": "yes", "state": "up",
+    "mtu": 1500, "mac": "02:00:00:00:10:00", "address": "192.168.0.1",
+    "mask": "255.255.255.0", "security-level": "private", "uptime": 123400
+  },
+  "Bridge1": {
+    "id": "Bridge1", "interface-name": "Bridge1", "type": "Bridge",
+    "description": "Guest network", "link": "up", "state": "up",
+    "mac": "02:00:00:00:10:03", "address": "10.1.30.1", "mask": "255.255.255.0",
+    "security-level": "protected"
+  },
+  "GigabitEthernet0": {
+    "id": "GigabitEthernet0", "interface-name": "GigabitEthernet0", "type": "GigabitEthernet",
+    "link": "up", "state": "up", "mac": "02:00:00:00:10:01"
+  },
+  "GigabitEthernet1": {
+    "id": "GigabitEthernet1", "interface-name": "ISP", "type": "GigabitEthernet",
+    "description": "Broadband connection", "link": "up", "connected": "yes", "state": "up",
+    "mac": "02:00:00:00:10:02", "address": "192.0.2.10", "mask": "255.255.255.0",
+    "gateway": "192.0.2.1", "defaultgw": true, "global": true, "security-level": "public",
+    "uptime": 5000
+  },
+  "WifiMaster0": {
+    "id": "WifiMaster0", "type": "WifiMaster", "link": "up", "state": "up",
+    "mac": "02:00:00:00:10:10", "channel": 6, "bandwidth": 20
+  },
+  "WifiMaster0/AccessPoint0": {
+    "id": "WifiMaster0/AccessPoint0", "type": "AccessPoint", "link": "up", "state": "up",
+    "mac": "02:00:00:00:10:11", "ssid": "TESTNET"
+  },
+  "WifiMaster1": {
+    "id": "WifiMaster1", "type": "WifiMaster", "link": "up", "state": "up",
+    "mac": "02:00:00:00:10:20", "channel": 36, "bandwidth": 80
+  },
+  "WifiMaster1/AccessPoint0": {
+    "id": "WifiMaster1/AccessPoint0", "type": "AccessPoint", "link": "up", "state": "up",
+    "mac": "02:00:00:00:10:21", "ssid": "TESTNET"
+  },
+  "Wireguard0": {"id": "Wireguard0", "type": "Wireguard", "state": "down", "mac": "00:00:00:00:00:00"}
+}
