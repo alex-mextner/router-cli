@@ -71,7 +71,7 @@ def test_a_peer_that_the_manager_never_reported_is_inferred_not_confirmed() -> N
 def test_the_hosts_own_doing_is_called_local_and_the_owner_need_not_act() -> None:
     def sudo(hour: int) -> str:
         return (
-            f"{stamp(at(16, hour, 0, 5))} {HOST} sudo[99]: ultra : TTY=pts/1 ; USER=root ; "
+            f"{stamp(at(16, hour, 0, 5))} {HOST} sudo[99]: tester : TTY=pts/1 ; USER=root ; "
             "COMMAND=/usr/sbin/ip link set eth0 down"
         )
 

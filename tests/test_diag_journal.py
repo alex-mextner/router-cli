@@ -174,13 +174,13 @@ def test_local_triggers_are_recognised() -> None:
         raw("kernel", "e1000e 0000:00:1f.6 eth0: Detected Hardware Unit Hang", at(16, 3, 0, 5)),
         raw(
             "sudo",
-            "ultra : TTY=pts/1 ; PWD=/ ; USER=root ; COMMAND=/usr/sbin/ip link set eth0 down",
+            "tester : TTY=pts/1 ; PWD=/ ; USER=root ; COMMAND=/usr/sbin/ip link set eth0 down",
             at(16, 3, 0, 6),
             pid=99,
         ),
         raw(
             "sudo",
-            "ultra : TTY=pts/1 ; PWD=/ ; USER=root ; "
+            "tester : TTY=pts/1 ; PWD=/ ; USER=root ; "
             "COMMAND=/usr/bin/systemctl restart NetworkManager",
             at(16, 3, 0, 7),
             pid=99,
@@ -200,7 +200,7 @@ def test_local_triggers_are_recognised() -> None:
 
 def test_harmless_lines_are_not_triggers() -> None:
     parsed = lines(
-        raw("sudo", "ultra : USER=root ; COMMAND=/usr/bin/apt update", pid=9),
+        raw("sudo", "tester : USER=root ; COMMAND=/usr/bin/apt update", pid=9),
         raw("kernel", "NETDEV WATCHDOG: eth1 (e1000): transmit queue 0 timed out"),
         nm_line(at(16, 3, 0, 1), "device (eth1): state change: activated -> deactivating"),
         nm_carrier_lost(at(16, 3, 0, 15)),

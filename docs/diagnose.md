@@ -116,7 +116,7 @@ Keys are only ever added; none is renamed or dropped.
   "since": "7d",                          // the --since text
   "active": true,                         // false with --no-active
   "network": {"interface": "enp4s0", "address": "192.168.0.56", "subnet": "192.168.0.0/24",
-              "gateway": "192.168.0.1", "gateway_mac": "a0:44:5c:6f:7a:b8"},   // null when unknown
+              "gateway": "192.168.0.1", "gateway_mac": "02:00:00:00:00:fe"},   // null when unknown
   "summary": {"critical": 2, "warning": 7, "info": 1},
   "checks": [{"name": "link-journal", "status": "ran", "detail": "584 relevant journal lines ..."}],
                                           // status: ran | degraded | skipped | unavailable

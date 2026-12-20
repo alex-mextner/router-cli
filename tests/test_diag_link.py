@@ -124,7 +124,7 @@ def test_nothing_local_and_no_reaction_is_an_inferred_peer() -> None:
 
 def test_a_local_trigger_just_before_means_this_host_did_it() -> None:
     sudo = (
-        f"{stamp(at(16, 3, 0, 5))} testhost sudo[99]: ultra : TTY=pts/1 ; USER=root ; "
+        f"{stamp(at(16, 3, 0, 5))} testhost sudo[99]: tester : TTY=pts/1 ; USER=root ; "
         "COMMAND=/usr/sbin/ip link set eth0 down"
     )
     facts = facts_from(
