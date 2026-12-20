@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>gw.example - Authorization Required</title>
+<style>body{font-family:sans-serif}form{margin:4em auto;width:20em}</style>
+</head>
+<body>
+<!-- Synthetic reduction of the unauthenticated sysauth page of a custom LuCI theme: no asset
+     URLs and no form action (the form posts back to the page it came from), only the two
+     field names of LuCI's login. -->
+<form method="post">
+<h2>Authorization Required</h2>
+<p>Please enter your username and password.</p>
+<label>Username <input class="cbi-input-user" type="text" name="luci_username" value="root"></label>
+<label>Password <input class="cbi-input-password" type="password" name="luci_password"></label>
+<input type="submit" value="Login">
+</form>
+</body>
+</html>

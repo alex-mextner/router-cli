@@ -27,15 +27,17 @@ import json
 import re
 from typing import Any, ClassVar
 
+from .. import htmlform
 from .._errors import (
     MissingTargetError,
+    NetworkError,
     NotLoggedInError,
     RouterCliError,
     RouterError,
     UsageError,
     unknown_item,
 )
-from ..http import HttpRequest, Transport
+from ..http import HttpRequest, HttpStatusError, Transport
 from ..models import (
     Device,
     Lease,
@@ -54,6 +56,42 @@ from .base import BaseDriver, Capability, SettingSpec, WritePlan
 NULL_SESSION = "0" * 32
 SECRET_OPTIONS = frozenset({"key", "password", "auth_secret", "priv_key", "sae_password"})
 ACCESS_DENIED = -32002
+LUCI_LOGIN_PATH = "/cgi-bin/luci/"
+_LUCI_URLS = re.compile(r"cgi-bin/luci|luci-static")
+# The two inputs of LuCI's sysauth login form (every theme, Lua and ucode LuCI). A form that
+# has both is LuCI's login; the word "LuCI" alone, or LuCI's URLs, can be anyone's.
+_LUCI_LOGIN_FIELDS = ("luci_username", "luci_password")
+
+
+def _has_luci_login_form(page: str) -> bool:
+    if not all(name in page for name in _LUCI_LOGIN_FIELDS):  # parse only a candidate
+        return False
+    return any(
+        all(form.has(name) for name in _LUCI_LOGIN_FIELDS) for form in htmlform.parse(page).forms
+    )
+
+
+def _is_luci_login_challenge(error: RouterError) -> bool:
+    """LuCI answers a request without a session with ``403`` and ``X-LuCI-Login-Required:
+    yes`` (its dispatcher, Lua and ucode; luci.js reads the header). The transport keeps the
+    status and the headers of an HTTP error, not its body."""
+    return (
+        isinstance(error, HttpStatusError)
+        and error.status == 403
+        and (error.header("x-luci-login-required") or "").strip().lower() == "yes"
+    )
+
+
+def _shows_luci(transport: Transport, path: str, urls: bool) -> bool:
+    """One GET: does this page carry LuCI's evidence (``urls``: LuCI's own URLs count too)?
+    An HTTP error is a page without evidence, except LuCI's own challenge; a network failure
+    propagates."""
+    try:
+        page = transport.get(path)
+    except RouterError as exc:
+        return _is_luci_login_challenge(exc)
+    return _has_luci_login_form(page) or (urls and _LUCI_URLS.search(page) is not None)
+
 
 # Single-section areas: (uci config, section, {key: help}).
 SECTION_AREAS: dict[str, tuple[str, str, dict[str, str]]] = {
@@ -225,16 +263,21 @@ class OpenWrt(BaseDriver):
     # ── detection ────────────────────────────────────────────────────────────
     @classmethod
     def probe(cls, transport: Transport) -> str | None:
-        try:
-            text = transport.get("/")
-        except RouterError:
-            return None
-        # LuCI's own URLs only. The bare word "LuCI", and a "<host> - LuCI" title, also appear
-        # in other vendors' pages (a comment in TP-Link's encrypted-LuCI web UI, a hostname in
-        # a title): a stored OpenWrt password is sent to whatever this probe accepts.
-        if re.search(r"cgi-bin/luci|luci-static", text):
+        # LuCI's own evidence only. The bare word "LuCI", and a "<host> - LuCI" title, also
+        # appear in other vendors' pages (a comment in TP-Link's encrypted-LuCI web UI, a
+        # hostname in a title): a stored OpenWrt password is sent to whatever this probe accepts.
+        # `/` first: its page names LuCI's URLs, or (redirected by the web server) is LuCI's
+        # 403 challenge, which is what a real LuCI answers a request without a session with
+        # (a login form on a page served with 200 counts too: a customised or static copy).
+        # A landing page that shows none of that gets one more GET, of LuCI's own login page.
+        # A network failure on `/` propagates (an unreachable host is not "an unknown
+        # router"); on the second GET `/` has answered, so that look just finds nothing.
+        if _shows_luci(transport, "/", urls=True):
             return "OpenWrt"
-        return None
+        try:
+            return "OpenWrt" if _shows_luci(transport, LUCI_LOGIN_PATH, urls=False) else None
+        except NetworkError:
+            return None
 
     # ── reads ────────────────────────────────────────────────────────────────
     def info(self) -> RouterInfo:
