@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from .._errors import NetworkError, RouterCliError, unknown_item
 from ..http import HttpRequest, Transport
+from .asuswrt import AsusWRT
 from .base import BaseDriver, Capability
 from .huawei_hg8xxx import HuaweiHG8xxx
 from .mikrotik import MikroTik
@@ -34,6 +35,9 @@ DRIVERS: dict[str, type[BaseDriver]] = {
     MikroTik.name: MikroTik,
     # before OpenWrt: its probe is one GET /auth that only a Keenetic answers with X-NDM-Realm
     Keenetic.name: Keenetic,
+    # before OpenWrt too: its probe wants the ASUSWRT login form's own field names, which no
+    # LuCI or other vendor page carries
+    AsusWRT.name: AsusWRT,
     OpenWrt.name: OpenWrt,
 }
 
@@ -62,6 +66,9 @@ ALIASES: dict[str, str] = {
     "zyxel-keenetic": "keenetic",
     "ndms": "keenetic",
     "netcraze": "keenetic",
+    "asus": "asuswrt",
+    "merlin": "asuswrt",
+    "asuswrt-merlin": "asuswrt",
 }
 
 
