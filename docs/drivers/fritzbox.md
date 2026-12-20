@@ -54,8 +54,14 @@ FRITZ! documents as the device MAC, is used.
 * TR-064 is on port 49000 (HTTP) or 49443 (TLS), not the web port. The driver prefixes the
   path with `:49000` (`:49443` over TLS); a `--host` that already carries a port is used
   as given.
-* `tr64desc.xml` supplies each service's control URL; FRITZ!'s documented default URLs are the
-  fallback.
+* `tr64desc.xml` supplies each service's control URL. It is accepted only if it is a TR-064
+  device description (a `<root>` whose first `deviceType` starts with `urn:dslforum-org:device:`):
+  any other well-formed XML a web server returns there ("TR-064 answers" for a UPnP-only router,
+  an XHTML page) is refused before `router login` asks for a password. A box that lists its
+  services is trusted about them (a service it does not list is never requested);
+  FRITZ!'s documented default URLs are the fallback only for a description that lists none. A
+  description that lists services but not `DeviceInfo` (every login starts with it) is refused
+  by `preflight` too; a control URL given as an absolute URL contributes its path.
 * Authentication is the documented **content level authentication**: an `InitChallenge` in the
   SOAP header, then a `ClientAuth` with `md5(md5(user:realm:password):nonce)`, then each
   answer's `NextChallenge` nonce for the next request. It needs only a request body, which is
@@ -81,7 +87,13 @@ FRITZ! documents as the device MAC, is used.
   with the transport's "answered HTTP 500". Exposing the body of an HTTP error in `http.py`
   would let the driver read it. [INFERENCE: not seen on a real box.]
 * FRITZ!Repeater / Powerline units answer `/jason_boxinfo.xml` too and are detected as
-  `fritzbox`; what they answer over TR-064 is not verified.
+  `fritzbox`, under their own model name (`FRITZ!Repeater 6000`). A model naming a repeater or
+  Powerline unit is not treated as a router, whatever services it lists: `router status` has no
+  WAN and no LAN router address (`extra.device_kind` says which), the `lan` and `dhcp` areas and
+  `router leases` are unsupported, `router devices` and the Wi-Fi areas still read. The role is
+  judged from the TR-064 description's model (no extra request); the model `info()` reports is
+  boxinfo's, with the description's as the fallback when the web port is silent. What a real
+  repeater answers over TR-064 is not verified; the fixture is hand-written.
 
 ## Sources
 

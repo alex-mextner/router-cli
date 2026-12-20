@@ -18,8 +18,9 @@ WHERE EACH THING IS
     * TR-064 itself is on a different port: 49000 (HTTP) or 49443 (TLS). ``Transport`` has no
       port argument, so the driver puts ``:49000`` in front of the path (``base_url + path``).
       A host given with an explicit port is used as given. ``GET :49000/tr64desc.xml`` is the
-      public device description: the control URL of each service (kept, with the documented
-      default URLs as the fallback) and ``serialNumber`` (documented as the device MAC).
+      public device description: the control URL of each service (kept; the documented
+      default URLs are the fallback only for a description that lists no services) and
+      ``serialNumber`` (documented as the device MAC).
     * Actions are SOAP POSTs (``SoapRequest``) to those control URLs with a ``SOAPACTION``
       header. Used: DeviceInfo ``GetInfo``; Hosts ``GetHostNumberOfEntries`` and
       ``GetGenericHostEntry``; WLANConfiguration:N ``GetInfo`` / ``GetTotalAssociations`` /
@@ -53,6 +54,9 @@ WHAT IT CANNOT DO
       that comes with 500 surfaces as the transport's "answered HTTP 500". The documented
       "Unauthenticated" challenge is an HTTP 200 on the firmware traces public write-ups
       show [INFERENCE]; if a box answers it with 500, login fails with that message.
+    * A FRITZ!Repeater / Powerline unit is detected too (it answers boxinfo); it is labelled by
+      its model, and the router-only reads (WAN, router address, DHCP leases, the ``lan`` and
+      ``dhcp`` areas) are skipped for it instead of sending requests to services it does not list.
     * TR-064 is off by default: "Allow access for applications" must be on in the box's
       home-network settings, and the user needs the box-settings right.
 """
@@ -95,6 +99,7 @@ TR064_PORT = 49000
 TR064_TLS_PORT = 49443
 
 SERVICE_PREFIX = "urn:dslforum-org:service:"
+DEVICE_PREFIX = "urn:dslforum-org:device:"
 SOAP_NS = "http://schemas.xmlsoap.org/soap/envelope/"
 SOAP_ENCODING = "http://schemas.xmlsoap.org/soap/encoding/"
 AUTH_NS = "http://soap-authentication.org/digest/2001/10/"
@@ -106,7 +111,8 @@ LAN_HOST = "LANHostConfigManagement:1"
 WAN_IP = "WANIPConnection:1"
 WAN_PPP = "WANPPPConnection:1"
 
-# The control URLs of FRITZ!'s own examples and service list; ``tr64desc.xml`` is preferred.
+# The control URLs of FRITZ!'s own examples and service list; used only when ``tr64desc.xml``
+# lists no services.
 DEFAULT_CONTROL = {
     DEVICE_INFO: "/upnp/control/deviceinfo",
     HOSTS: "/upnp/control/hosts",
@@ -178,6 +184,15 @@ class BoxInfo:
     mac: str | None  # the file calls it Serial; it is the LAN MAC
 
 
+def unit_kind(model: str) -> str:
+    """ "router", or "repeater" / "powerline" for the FRITZ! units that answer boxinfo and the
+    device description but have no WAN side or routing to read."""
+    lowered = model.lower()
+    if "repeater" in lowered:
+        return "repeater"
+    return "powerline" if "powerline" in lowered else "router"
+
+
 def parse_boxinfo(text: str) -> BoxInfo | None:
     """None when the text is not a FRITZ!OS box-info document (any other host's answer)."""
     try:
@@ -207,11 +222,41 @@ class Description:
     services: dict[str, str]  # "Hosts:1" -> "/upnp/control/hosts"
 
 
+def _control_path(control: str) -> str | None:
+    """The path (and query) a control URL names on the box's own host. The driver always sends
+    to its own origin, so only the path of an absolute URL matters; a relative one is relative to
+    the root. None for an empty or malformed one."""
+    if not control:
+        return None
+    try:
+        parts = urlsplit(control)
+    except ValueError:
+        return None
+    path = parts.path if parts.scheme or control.startswith("//") else control.split("?")[0]
+    if not path:
+        return None
+    path = "/" + path.lstrip("/")
+    query = parts.query
+    return f"{path}?{query}" if query else path
+
+
 def parse_description(text: str) -> Description:
+    """The device description, or a RouterError when the document is not one: any well-formed
+    XML a web server answers at that path would otherwise read as "TR-064 answers"."""
     root = parse_xml(text, "device description")
     model = mac = ""
     services: dict[str, str] = {}
     first_device = next((e for e in root.iter() if local(e.tag) == "device"), None)
+    device_type = (
+        child_values(first_device).get("deviceType", "") if first_device is not None else ""
+    )
+    if local(root.tag) != "root" or not device_type.startswith(DEVICE_PREFIX):
+        raise RouterError(
+            what="the FRITZ!Box device description is not a TR-064 device description",
+            why=f"root element {local(root.tag)!r}, first deviceType {device_type[:60]!r} "
+            f"(expected <root> and {DEVICE_PREFIX}...)",
+            how="is this really a FRITZ!Box with TR-064 on? try `router detect`",
+        )
     if first_device is not None:
         top = child_values(first_device)
         model = top.get("modelName", "")
@@ -221,8 +266,8 @@ def parse_description(text: str) -> Description:
             continue
         values = child_values(element)
         kind, control = values.get("serviceType", ""), values.get("controlURL", "")
-        if kind.startswith(SERVICE_PREFIX) and control.startswith("/"):
-            services[kind[len(SERVICE_PREFIX) :]] = control
+        if kind.startswith(SERVICE_PREFIX) and (path := _control_path(control)):
+            services[kind[len(SERVICE_PREFIX) :]] = path
     return Description(model=model, mac=_mac_of(mac), services=services)
 
 
@@ -413,6 +458,8 @@ class FritzBox(BaseDriver):
         self._boxinfo_cache: BoxInfo | None = None
         self._description_cache: Description | None = None
         self._radios_cache: list[Radio] | None = None
+        self._kind_cache: str | None = None
+        self._web_port_error: NetworkError | None = None
 
     # ── detection ────────────────────────────────────────────────────────────
     @classmethod
@@ -429,7 +476,16 @@ class FritzBox(BaseDriver):
         """One GET of the public device description on the TR-064 port, so a password is not
         typed for a box whose TR-064 is off."""
         description = self._description()
-        return f"TR-064 answers ({description.model})" if description.model else "TR-064 answers"
+        if description.services and DEVICE_INFO not in description.services:
+            raise RouterError(
+                what=f"{self.bare_host}'s TR-064 description does not list DeviceInfo",
+                why="every TR-064 login starts with a DeviceInfo request",
+                how="is this really a FRITZ!Box with TR-064 on? try `router detect`",
+            )
+        model = description.model
+        note = f"TR-064 answers ({model})" if model else "TR-064 answers"
+        kind = unit_kind(model)
+        return note if kind == "router" else f"{note}: a {kind} unit, no WAN or routing to read"
 
     # ── transport plumbing ───────────────────────────────────────────────────
     def _prefix(self) -> str:
@@ -444,6 +500,8 @@ class FritzBox(BaseDriver):
             try:
                 text = self.transport.get(self._prefix() + DESCRIPTION)
             except NetworkError as exc:
+                if self._web_port_error is not None:
+                    raise self._web_port_error from exc  # the whole host is down, not TR-064 off
                 raise NetworkError(
                     what=f"TR-064 on {self.bare_host} did not answer",
                     why=exc.why or exc.what,
@@ -459,7 +517,10 @@ class FritzBox(BaseDriver):
         return self._description_cache
 
     def _control(self, service: str) -> str:
-        found = self._description().services.get(service) or DEFAULT_CONTROL.get(service)
+        listed = self._description().services
+        # a box that lists its services is trusted about them: a request for one it does not
+        # list is a guess at a URL that is not there (a repeater has no WAN or DHCP service)
+        found = listed.get(service) if listed else DEFAULT_CONTROL.get(service)
         if found is None:
             raise unsupported(self.name, f"the {service} service (this box does not list it)")
         return found
@@ -583,6 +644,10 @@ class FritzBox(BaseDriver):
                 self._boxinfo_cache = parse_boxinfo(self.transport.get(BOXINFO))
             except RouterError:
                 self._boxinfo_cache = None  # a host given with its TR-064 port may not serve it
+            except NetworkError as exc:
+                # a silent web port leaves the TR-064 description to name the box
+                self._boxinfo_cache = None
+                self._web_port_error = exc
             self._boxinfo_read = True
         return self._boxinfo_cache
 
@@ -628,10 +693,34 @@ class FritzBox(BaseDriver):
     def uptime_s(self) -> int | None:
         return _int(self.call(DEVICE_INFO, "GetInfo").get("NewUpTime", ""))
 
+    def _kind(self) -> str:
+        """ "router" unless the model names a repeater / Powerline unit. The model is the TR-064
+        description's (the document every TR-064 read fetches anyway, so no extra request);
+        boxinfo only when the description names none."""
+        if self._kind_cache is None:
+            model = self._description().model
+            if not model:
+                box = self._boxinfo()
+                model = box.name if box else ""
+            self._kind_cache = unit_kind(model)
+        return self._kind_cache
+
+    def _require_router(self, what: str) -> None:
+        if self._kind() != "router":
+            raise unsupported(
+                self.name, f"{what} (this {self._kind()} unit is not the network's router)"
+            )
+
     def status(self) -> Status:
         uptime = self.uptime_s()
-        connection = self._wan()
-        lan = _list(self.call(LAN_HOST, "GetInfo").get("NewIPRouters", ""))
+        router = self._kind() == "router"
+        connection = self._wan() if router else None
+        listed = self._description().services
+        lan = (
+            _list(self.call(LAN_HOST, "GetInfo").get("NewIPRouters", ""))
+            if router and (not listed or LAN_HOST in listed)
+            else []
+        )
         wan = None
         if connection is not None:
             wan = WanInfo(
@@ -639,7 +728,7 @@ class FritzBox(BaseDriver):
                 dns=_list(connection.get("NewDNSServers", "")),
                 mac=_mac_of(connection.get("NewMACAddress", "")),
             )
-        extra: dict[str, Any] = {}
+        extra: dict[str, Any] = {"device_kind": self._kind()}
         if connection is not None:
             extra["wan_connections"] = [
                 {
@@ -777,6 +866,7 @@ class FritzBox(BaseDriver):
         return out
 
     def leases(self) -> list[Lease]:
+        self._require_router("DHCP leases")
         return [
             Lease(
                 mac=host.mac,
@@ -817,6 +907,8 @@ class FritzBox(BaseDriver):
         return [SettingSpec(key, help_text, writable=False) for key, help_text in keys.items()]
 
     def read_area(self, area: str, show_secrets: bool = False) -> dict[str, Any]:
+        if area in ("lan", "dhcp"):
+            self._require_router(f"the {area} area")
         if area == "lan":
             got = self.call(LAN_HOST, "GetInfo")
             routers = _list(got.get("NewIPRouters", ""))
