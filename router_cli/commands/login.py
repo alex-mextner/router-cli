@@ -87,6 +87,8 @@ what it does for each, in this order:
      ONT) what its login says: locked, nearly locked, a login flow router-cli cannot speak
   2. skips it when a login is stored, sending nothing (--check tries the stored login once;
      --refresh or --password-stdin replaces it)
+     (a login pinned to https that is replaced over a typed http:// --host loses its pin;
+     stderr says so, naming both endpoints, before the password is sent)
   3. asks for the password: hidden at the prompt, or one line of stdin with --password-stdin
      (one router; never in argv or the environment). For a Xiaomi mesh it offers the same
      password for the other nodes
@@ -156,7 +158,9 @@ def _parser() -> argparse.ArgumentParser:
         "--refresh",
         action="store_true",
         help="ask for a new password for a router that already has a login stored (nothing is "
-        "tried first)",
+        "tried first). With a typed http:// --host it REPLACES an https pin: the new login is "
+        "stored with http (stderr names the old and the new endpoint before the password is "
+        "sent)",
     )
     p.add_argument("--host", help="a raw router address (instead of looking for routers)")
     p.add_argument(
@@ -627,6 +631,21 @@ def _offer_sharing(
         shared[name] = (password, {o.mac or "" for o in others})
 
 
+def _warn_pin_replaced(item: Item) -> None:
+    """A password typed for a router whose stored login is pinned to https, over a plain-http
+    endpoint (``--refresh`` / ``--password-stdin`` with ``--host http://...``): the login that
+    succeeds is stored with http, so the pin goes. Said before the password is sent."""
+    stored = item.stored
+    if stored is None or not stored.pinned_https or not item.endpoint.startswith("http://"):
+        return
+    print(
+        f"{item.ip}: the login stored for this router is pinned to {stored.base_for(item.ip)}; "
+        f"this one goes to {item.endpoint} over plain http, in the clear, and REPLACES the pin "
+        "(later commands will send the stored password over http too)",
+        file=sys.stderr,
+    )
+
+
 def _login(
     args: argparse.Namespace, item: Item, shared: Shared, others: list[Item]
 ) -> dict[str, Any]:
@@ -649,6 +668,7 @@ def _login(
     if left:
         row.update(status=left, verified=left == "already-ok")
         return row
+    _warn_pin_replaced(item)
     driver = _open(args, item, name)
     note = driver.preflight()
     if note:

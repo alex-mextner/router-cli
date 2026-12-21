@@ -340,7 +340,7 @@ def locate(router: Router, *, deep: bool = True, announce: bool = True) -> addre
     return located
 
 
-def _host_part(raw: str) -> str:
+def host_part(raw: str) -> str:
     return (
         credentials.host_key(raw).split("/", 1)[0].rsplit(":", 1)[0]
         if ":" in credentials.host_key(raw)
@@ -385,7 +385,7 @@ def raw_target(raw: str, source: str) -> Target:
     """An address the user gave: ``--host`` / ``ROUTER_CLI_HOST`` / an IP selector. Learns the
     MAC answering there (one probe), finds the stored router with it and refreshes the cache."""
     base = normalize_base(raw)
-    host = _host_part(raw)
+    host = host_part(raw)
     explicit = "://" in raw  # only a scheme is a choice; a bare port keeps the stored scheme
     given_port = _given_port(raw)  # an invalid port stops here, before any probe
     mac = _world.WORLD.mac_at(host) if is_ipv4(host) else None
@@ -480,7 +480,7 @@ def mac_of_host(ip: str) -> str | None:
 
 def entry_for_host(host: str) -> credentials.Entry | None:
     """The stored login of the router answering at ``host`` (by MAC), or None."""
-    ip = _host_part(host)
+    ip = host_part(host)
     if not is_ipv4(ip):
         return None
     mac = mac_of_host(ip)

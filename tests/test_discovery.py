@@ -187,7 +187,6 @@ def test_miwifi_parse_clients_older_shape() -> None:
 
 MIWIFI = Path(__file__).parent / "fixtures" / "miwifi"
 ROOT_NODE, SAT_NODE = "02:00:00:00:00:a0", "02:00:00:00:00:a1"
-ROOT_LL = "fe80::0:ff:fe00:a0%eth0"  # the EUI-64 link-local address of ROOT_NODE on eth0
 
 
 def mi_fixture(node: str) -> dict[str, Any]:
@@ -273,6 +272,7 @@ class MeshFake:
         self.gets: list[str] = []
         self.sent: list[HttpRequest] = []
         self.logins: list[str] = []  # the password each login request carried (hashed form)
+        self.reply_code: int | None = None  # answers every login with this code (a lock: 403)
 
     def get(self, path: str) -> str:
         check_path(path)
@@ -291,6 +291,8 @@ class MeshFake:
         assert request.kind == "login"
         fields = dict(request.fields)
         self.logins.append(fields["password"])
+        if self.reply_code:
+            return json.dumps({"code": self.reply_code})
         if self.password is not None:
             right = password_hash(self.password, fields["nonce"], sha256=True)
             if fields["password"] != right:
@@ -311,49 +313,94 @@ def test_miwifi_driver_reads_a_node() -> None:
     assert (device.band, device.rssi_dbm, device.connected_s) == ("5GHz", -54, 334006)
 
 
-def test_discover_asks_every_mesh_node(monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan) -> None:
-    fakes: dict[str, MeshFake] = {}
-    fakelan.link_local[ROOT_LL] = ROOT_NODE
+SAT_LL = "fe80::0:ff:fe00:a1%eth0"  # the EUI-64 link-local address of SAT_NODE on eth0
+IMPOSTOR = "02:00:00:00:00:99"
+RECORDED = {"model": "xiaomi.router.synth", "hardware": "SYN1", "display_name": "Synth"}
+FAKE_NODE = "02:00:00:00:00:77"  # a Xiaomi the inventory remembers; no node of the mesh lists it
 
-    def transport(base: str, timeout: float = 8.0, host_header: str | None = None) -> MeshFake:
+
+class Mesh:
+    """A root stored by its address (``10.9.8.2``, password ``root_password``) and one more
+    node over link-local: what that node reports, its own stored login and who answers ARP-wise
+    are the test's to set. ``fakes`` are the transports the collection asked for."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        fakelan: FakeLan,
+        *,
+        root_password: str = "mesh-password",
+        node: str = SAT_NODE,
+        reported: dict[str, Any] | None = None,
+        node_password: str | None = None,
+        seen: str | None = "node",
+        reply_code: int | None = None,
+    ) -> None:
+        self.node = node
+        self.node_ll = SAT_LL if node == SAT_NODE else link_local_of(node)
+        credentials.store(ROOT_NODE, "miwifi", "admin", root_password)
+        root = credentials.entry(ROOT_NODE)
+        assert root is not None
+        monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.2", root)])
+        fakelan.link_local[self.node_ll] = node if seen == "node" else seen  # type: ignore[assignment]
+        if seen is None:
+            del fakelan.link_local[self.node_ll]
+        self.fakes: dict[str, MeshFake] = {}
+        self.asked: list[MeshFake] = []  # every transport, in order (a node can be asked twice)
+        self.root_password, self.reported = root_password, reported
+        self.node_password, self.reply_code = node_password, reply_code
+        monkeypatch.setattr(discover, "HttpTransport", self._transport)
+
+    def _transport(
+        self, base: str, timeout: float = 8.0, host_header: str | None = None
+    ) -> MeshFake:
         if base.startswith("https://[fe80::"):
-            assert host_header == "localhost"
-        node = "root" if base.endswith("a0%eth0]") else "satellite"
-        fakes[base] = MeshFake(node, base, {"mac": ROOT_NODE} if node == "root" else None)
-        return fakes[base]
+            fake = MeshFake("satellite", base, self.reported, self.node_password)
+            fake.reply_code = self.reply_code
+        else:
+            fake = MeshFake("root", base, {"mac": ROOT_NODE}, self.root_password)
+        self.fakes[base] = fake
+        self.asked.append(fake)
+        return fake
 
-    stored = credentials.Entry("02:00:00:00:00:a1", driver="miwifi", username="admin")
-    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.3", stored)])
-    monkeypatch.setattr(discover.credentials, "password_for", lambda *a: "secret")
-    monkeypatch.setattr(discover, "HttpTransport", transport)
-    status, clients, _nodes = discover._collect_miwifi("eth0", [ROOT_NODE, SAT_NODE])
+    @property
+    def link_local_node(self) -> MeshFake | None:
+        return self.fakes.get(f"https://[{self.node_ll}]")
+
+    def collect(self) -> tuple[str, list[MiClient], list[dict[str, Any]]]:
+        return discover._collect_miwifi("eth0", [ROOT_NODE, self.node])
+
+
+def link_local_of(mac: str) -> str:
+    return discover.link_local(mac, "eth0")
+
+
+def test_discover_asks_every_mesh_node(monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan) -> None:
+    mesh = Mesh(monkeypatch, fakelan, reported={"mac": SAT_NODE})
+    status, clients, _nodes = mesh.collect()
     assert status == "ok" and len(clients) == 28
-    # the satellite by its stored address, the root over link-local; the satellite not twice
-    assert sorted(fakes) == ["http://10.9.8.3", "https://[fe80::0:ff:fe00:a0%eth0]"]
-    assert all(f.sent[-1].kind == "logout" for f in fakes.values())
-    assert all(sum(r.kind == "login" for r in f.sent) == 1 for f in fakes.values())
+    # the root by its stored address, the satellite over link-local; the root not twice
+    assert sorted(mesh.fakes) == ["http://10.9.8.2", f"https://[{SAT_LL}]"]
+    assert all(f.sent[-1].kind == "logout" for f in mesh.fakes.values())
+    assert all(sum(r.kind == "login" for r in f.sent) == 1 for f in mesh.fakes.values())
     # no credentials stored at all: no mesh node is asked
     monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [])
     assert discover._collect_miwifi("eth0", [ROOT_NODE]) == ("no-credentials", [], [])
 
 
 # ── the mesh password goes only to a node that proves who it is ─────────────
-IMPOSTOR = "02:00:00:00:00:99"
-RECORDED = {"model": "xiaomi.router.synth", "hardware": "SYN1", "display_name": "Synth"}
-
-
 @pytest.mark.parametrize(
     ("reported", "recorded", "seen", "gets_login"),
     [
-        ({"mac": ROOT_NODE}, None, ROOT_NODE, True),  # the node says who it is, the table agrees
-        ({"hardware": "SYN1", "displayName": "Synth"}, RECORDED, ROOT_NODE, True),  # same node
-        ({}, {"model": "xiaomi.router.synth"}, ROOT_NODE, True),  # a record with a model only
-        ({"mac": IMPOSTOR}, None, ROOT_NODE, False),  # it reports another MAC
-        ({"mac": IMPOSTOR}, RECORDED, ROOT_NODE, False),  # ... whatever its model says
-        ({}, None, ROOT_NODE, False),  # nothing to compare with: unverified
-        ({"hardware": "OTHER"}, RECORDED, ROOT_NODE, False),  # another hardware than recorded
-        ({"mac": ROOT_NODE}, None, IMPOSTOR, False),  # the kernel saw another MAC answer there
-        ({"mac": ROOT_NODE}, None, None, False),  # ... or none
+        ({"mac": SAT_NODE}, None, "node", True),  # the node says who it is, the table agrees
+        ({"hardware": "SYN1", "displayName": "Synth"}, RECORDED, "node", True),  # same node
+        ({}, {"model": "xiaomi.router.synth"}, "node", True),  # a record with a model only
+        ({"mac": IMPOSTOR}, None, "node", False),  # it reports another MAC
+        ({"mac": IMPOSTOR}, RECORDED, "node", False),  # ... whatever its model says
+        ({}, None, "node", False),  # nothing to compare with: unverified
+        ({"hardware": "OTHER"}, RECORDED, "node", False),  # another hardware than recorded
+        ({"mac": SAT_NODE}, None, IMPOSTOR, False),  # the kernel saw another MAC answer there
+        ({"mac": SAT_NODE}, None, None, False),  # ... or none
     ],
     ids=[
         "reports-mac", "matches-record", "model-only", "other-mac", "other-mac-same-model",
@@ -368,28 +415,201 @@ def test_a_link_local_node_gets_the_mesh_password_only_when_it_proves_who_it_is(
     monkeypatch: pytest.MonkeyPatch,
     fakelan: FakeLan,
 ) -> None:
-    credentials.store(SAT_NODE, "miwifi", "admin", "secret")
-    stored = credentials.entry(SAT_NODE)
-    assert stored is not None
-    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.3", stored)])
-    if seen:
-        fakelan.link_local[ROOT_LL] = seen
+    mesh = Mesh(monkeypatch, fakelan, reported=reported, seen=seen)
     if recorded:
         with Inventory() as inv:
-            inv.save_fact(ROOT_NODE, "miwifi_info", recorded)
-    fakes: dict[str, MeshFake] = {}
+            inv.save_fact(SAT_NODE, "miwifi_info", recorded)
+    status, _clients, _nodes = mesh.collect()
+    node = mesh.link_local_node
+    assert node is not None and bool(node.logins) is gets_login
+    if not gets_login:
+        assert "not verified" in status and "no password was sent" in status
+
+
+def test_a_fake_xiaomi_the_inventory_remembers_but_no_logged_in_node_lists_gets_no_login(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    """It answers under a Xiaomi OUI, passes detection and every identity check (it reports its
+    own MAC, the neighbour table agrees, init_info matches the record it was enrolled with) and
+    the root never listed it: the shared password stays with the root."""
+    mesh = Mesh(monkeypatch, fakelan, node=FAKE_NODE, reported={"mac": FAKE_NODE})
+    with Inventory() as inv:
+        inv.save_fact(FAKE_NODE, "miwifi_info", RECORDED)
+    status, _clients, _nodes = mesh.collect()
+    node = mesh.link_local_node
+    assert node is None or node.logins == []
+    assert "lists this MAC as a mesh node" in status and "was not sent" in status
+
+
+def test_a_node_listed_only_by_a_node_that_got_in_with_the_shared_password_is_not_vouched_for(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    """Listing is trusted from a node that logged in with a login stored for it: the satellite
+    took the shared password, so its claim that a third node is part of the mesh counts for
+    nothing."""
+    other = "02:00:00:00:00:a2"
+    mesh = Mesh(monkeypatch, fakelan, reported={"mac": SAT_NODE})
+    fakelan.link_local[link_local_of(other)] = other
+    plain = mesh._transport
 
     def transport(base: str, timeout: float = 8.0, host_header: str | None = None) -> MeshFake:
-        link = base.startswith("https://[fe80::")
-        fakes[base] = MeshFake("root" if link else "satellite", base, reported if link else None)
-        return fakes[base]
+        fake = plain(base, timeout, host_header)
+        if base == f"https://[{SAT_LL}]":
+            fake.data["misystem_topo_graph"] = {
+                "graph": {"ip": "10.9.8.3", "leafs": [{"mac": other}]}
+            }
+        elif base == f"https://[{link_local_of(other)}]":
+            fake.init = {"mac": other}
+        return fake
+
+    monkeypatch.setattr(discover, "HttpTransport", transport)
+    status, _clients, _nodes = discover._collect_miwifi("eth0", [ROOT_NODE, SAT_NODE, other])
+    assert "lists this MAC as a mesh node" in status
+    assert [f.logins for f in mesh.asked if link_local_of(other) in f.base_url] == []
+
+
+def test_an_address_an_authenticated_node_names_does_not_vouch_for_whoever_holds_it(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    """The root's node list names the satellite by address (10.9.8.3), and its device list shows
+    ANOTHER device at that address: matching by address would vouch for that device."""
+    mesh = Mesh(monkeypatch, fakelan, node=FAKE_NODE, reported={"mac": FAKE_NODE})
+    with Inventory() as inv:
+        inv.save_fact(FAKE_NODE, "miwifi_info", RECORDED)
+    plain = mesh._transport
+
+    def transport(base: str, timeout: float = 8.0, host_header: str | None = None) -> MeshFake:
+        fake = plain(base, timeout, host_header)
+        if base.startswith("http://"):
+            fake.data["xqsystem_device_list"]["list"].append(
+                {"mac": FAKE_NODE, "ip": "10.9.8.3", "type": "line"}
+            )
+        return fake
+
+    monkeypatch.setattr(discover, "HttpTransport", transport)
+    status, _clients, _nodes = mesh.collect()
+    assert mesh.link_local_node is None or mesh.link_local_node.logins == []
+    assert "lists this MAC as a mesh node" in status
+
+
+def test_with_only_a_satellite_stored_the_root_over_link_local_gets_no_shared_password(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    """The limit of vouching, pinned: a satellite lists only itself, so a root reached over
+    link-local (its IPv4 shared) is read only with a login stored for the root itself."""
+    credentials.store(SAT_NODE, "miwifi", "admin", "mesh-password")
+    sat = credentials.entry(SAT_NODE)
+    assert sat is not None
+    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.3", sat)])
+    fakelan.link_local[link_local_of(ROOT_NODE)] = ROOT_NODE
+    made: list[MeshFake] = []
+
+    def transport(base: str, timeout: float = 8.0, host_header: str | None = None) -> MeshFake:
+        fake = MeshFake("root" if "fe80" in base else "satellite", base, {"mac": ROOT_NODE})
+        made.append(fake)
+        return fake
 
     monkeypatch.setattr(discover, "HttpTransport", transport)
     status, _clients, _nodes = discover._collect_miwifi("eth0", [ROOT_NODE])
-    node = fakes[f"https://[{ROOT_LL}]"]
-    assert bool(node.logins) is gets_login
-    if not gets_login:
-        assert "not verified" in status and "no password was sent" in status
+    assert not [f for f in made if "fe80" in f.base_url]  # not even asked
+    assert "lists this MAC as a mesh node" in status
+
+
+def test_a_node_locked_at_its_stored_address_is_not_sent_the_shared_password_over_link_local(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    """The satellite's stored login is answered with a lock (code 403) at its address; it is
+    listed by the root, so the shared password would be next: a second attempt on a box that
+    is counting."""
+    credentials.store(ROOT_NODE, "miwifi", "admin", "mesh-password")
+    credentials.store(SAT_NODE, "miwifi", "admin", "older", make_default=False)
+    root, sat = credentials.entry(ROOT_NODE), credentials.entry(SAT_NODE)
+    assert root is not None and sat is not None
+    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.2", root), ("10.9.8.3", sat)])
+    fakelan.link_local[SAT_LL] = SAT_NODE
+    made: list[MeshFake] = []
+
+    def transport(base: str, timeout: float = 8.0, host_header: str | None = None) -> MeshFake:
+        mine = "root" if base.endswith(".2") else "satellite"
+        fake = MeshFake(mine, base, {"mac": SAT_NODE}, "mesh-password" if mine == "root" else None)
+        if mine == "satellite":
+            fake.reply_code = 403
+        made.append(fake)
+        return fake
+
+    monkeypatch.setattr(discover, "HttpTransport", transport)
+    discover._collect_miwifi("eth0", [SAT_NODE])
+    assert [len(f.logins) for f in made if f.node == "satellite"] == [1]  # by its address only
+
+
+def test_a_node_is_read_whatever_the_order_in_which_the_nodes_that_vouch_for_it_are_asked(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    """Satellite N has no login of its own and is listed only by node X (reached over
+    link-local with its own login); N comes first in the list. It is asked after X."""
+    n, x = "02:00:00:00:00:a2", "02:00:00:00:00:b0"
+    credentials.store(ROOT_NODE, "miwifi", "admin", "mesh-password")
+    credentials.store(x, "miwifi", "admin", "x-own", make_default=False)
+    root = credentials.entry(ROOT_NODE)
+    assert root is not None
+    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.2", root)])
+    for mac in (n, x):
+        fakelan.link_local[link_local_of(mac)] = mac
+    made: dict[str, MeshFake] = {}
+
+    def transport(base: str, timeout: float = 8.0, host_header: str | None = None) -> MeshFake:
+        if base.startswith("http://"):
+            fake = MeshFake("root", base, {"mac": ROOT_NODE}, "mesh-password")
+        elif base == f"https://[{link_local_of(x)}]":
+            fake = MeshFake("satellite", base, {"mac": x}, "x-own")
+            fake.data["misystem_topo_graph"] = {"graph": {"ip": "10.9.8.9", "leafs": [{"mac": n}]}}
+        else:
+            fake = MeshFake("satellite", base, {"mac": n}, "mesh-password")
+        made[base] = fake
+        return fake
+
+    monkeypatch.setattr(discover, "HttpTransport", transport)
+    status, _clients, _nodes = discover._collect_miwifi("eth0", [n, x])
+    assert made[f"https://[{link_local_of(n)}]"].logins  # read, though it came first
+    assert "lists this MAC" not in status
+
+
+def test_a_node_whose_own_login_is_refused_gets_the_listed_shared_one_once(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    credentials.store(SAT_NODE, "miwifi", "admin", "outdated-own", make_default=False)
+    mesh = Mesh(monkeypatch, fakelan, reported={"mac": SAT_NODE}, node_password="mesh-password")
+    status, clients, _nodes = mesh.collect()
+    node_logins = [f.logins for f in mesh.asked if f.base_url.startswith("https://[fe80")]
+    assert [len(x) for x in node_logins] == [1, 1]  # the own one (refused), the shared one
+    assert len(clients) == 28  # the node was read ...
+    assert status.startswith("partial") and "login stored for this node was rejected" in status
+
+
+def test_a_refused_own_login_is_not_followed_by_the_shared_one_when_nobody_listed_the_node(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    credentials.store(FAKE_NODE, "miwifi", "admin", "outdated-own", make_default=False)
+    mesh = Mesh(monkeypatch, fakelan, node=FAKE_NODE, reported={"mac": FAKE_NODE})
+    with Inventory() as inv:
+        inv.save_fact(FAKE_NODE, "miwifi_info", RECORDED)
+    mesh.node_password = "mesh-password"
+    mesh.collect()
+    node = mesh.link_local_node
+    assert node is not None and len(node.logins) == 1  # its own only
+
+
+def test_a_lock_is_not_followed_by_a_second_password(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    """Only the wrong-password answer (code 401) is followed by the shared login; any other
+    refusal (a lock, a rate limit) ends the node's turn: the box counts failed logins."""
+    credentials.store(SAT_NODE, "miwifi", "admin", "own", make_default=False)
+    mesh = Mesh(monkeypatch, fakelan, reported={"mac": SAT_NODE}, reply_code=403)
+    status, _clients, _nodes = mesh.collect()
+    asked = [f for f in mesh.asked if f.base_url.startswith("https://[fe80")]
+    assert [len(f.logins) for f in asked] == [1]  # one request, no second password after it
+    assert "rejected the login" in status
 
 
 def test_a_node_whose_stored_login_was_refused_by_its_address_is_not_sent_it_again(
@@ -397,74 +617,51 @@ def test_a_node_whose_stored_login_was_refused_by_its_address_is_not_sent_it_aga
 ) -> None:
     """The run over the stored address is one login; the link-local run must not be a second
     one with the same refused password (the box counts them, the timer runs every 5 minutes)."""
-    credentials.store(ROOT_NODE, "miwifi", "admin", "changed-in-the-web-ui")
-    stored = credentials.entry(ROOT_NODE)
-    assert stored is not None
-    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.2", stored)])
-    fakelan.link_local[ROOT_LL] = ROOT_NODE
-    fakes: dict[str, MeshFake] = {}
-
-    def transport(base: str, timeout: float = 8.0, host_header: str | None = None) -> MeshFake:
-        fakes[base] = MeshFake("root", base, {"mac": ROOT_NODE}, password="the-new-password")
-        return fakes[base]
-
-    monkeypatch.setattr(discover, "HttpTransport", transport)
-    discover._collect_miwifi("eth0", [ROOT_NODE])
-    assert [len(f.logins) for f in fakes.values()] == [1]  # by its address only
+    mesh = Mesh(monkeypatch, fakelan, node=ROOT_NODE, reported={"mac": ROOT_NODE})
+    mesh.root_password = "the-new-password"  # the stored one is out of date
+    mesh.collect()
+    assert [len(f.logins) for f in mesh.fakes.values()] == [1]  # by its address only
 
 
-def test_a_password_a_node_refused_is_not_sent_to_it_again_as_the_mesh_fallback(
+def test_a_password_a_node_refused_is_not_sent_to_it_again_as_the_shared_one(
     monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
 ) -> None:
-    """Root and satellite share the mesh password P; the root refuses it (changed in its web
-    UI), the satellite accepts it and so P becomes the fallback: it is not tried on the root
-    over link-local after the root refused it by its address."""
+    """Root and satellite are both stored with P (the mesh password, since changed on the root).
+    The root refuses P by its address; the satellite accepts it, lists the root, and P becomes
+    the shared login: it is not tried on the root again over link-local."""
     credentials.store(ROOT_NODE, "miwifi", "admin", "P")
     credentials.store(SAT_NODE, "miwifi", "admin", "P", make_default=False)
     root, sat = credentials.entry(ROOT_NODE), credentials.entry(SAT_NODE)
     assert root is not None and sat is not None
-    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.2", root), ("10.9.8.3", sat)])
-    fakelan.link_local[ROOT_LL] = ROOT_NODE
-    fakes: dict[str, MeshFake] = {}
+    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.3", sat), ("10.9.8.2", root)])
+    fakelan.link_local[link_local_of(ROOT_NODE)] = ROOT_NODE
+    made: list[MeshFake] = []
 
     def transport(base: str, timeout: float = 8.0, host_header: str | None = None) -> MeshFake:
-        mine = "root" if base.endswith(".2") or "fe80" in base else "satellite"
-        password = "changed" if mine == "root" else "P"
-        fakes[base] = MeshFake(mine, base, {"mac": ROOT_NODE} if mine == "root" else None, password)
-        return fakes[base]
+        mine = "satellite" if base.endswith(".3") else "root"
+        fake = MeshFake(mine, base, {"mac": ROOT_NODE}, "P" if mine == "satellite" else "changed")
+        if mine == "satellite":  # it lists the root by MAC
+            fake.data["misystem_topo_graph"] = {
+                "graph": {"ip": "10.9.8.3", "leafs": [{"ip": "10.9.8.2", "mac": ROOT_NODE}]}
+            }
+        made.append(fake)
+        return fake
 
     monkeypatch.setattr(discover, "HttpTransport", transport)
     discover._collect_miwifi("eth0", [ROOT_NODE])
-    assert len(fakes["http://10.9.8.2"].logins) == 1
-    assert f"https://[{ROOT_LL}]" not in fakes or not fakes[f"https://[{ROOT_LL}]"].logins
+    root_logins = [len(f.logins) for f in made if f.password == "changed"]
+    assert root_logins == [1]  # by its address only
 
 
 def test_a_node_with_its_own_stored_login_gets_that_one_not_the_mesh_fallback(
     monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
 ) -> None:
-    credentials.store(SAT_NODE, "miwifi", "admin", "mesh-password")
-    credentials.store(ROOT_NODE, "miwifi", "admin", "own-password", make_default=False)
-    stored = credentials.entry(SAT_NODE)
-    assert stored is not None
-    monkeypatch.setattr(discover, "_miwifi_hosts", lambda: [("10.9.8.3", stored)])
-    fakelan.link_local[ROOT_LL] = ROOT_NODE
-    fakes: dict[str, MeshFake] = {}
-
-    def transport(base: str, timeout: float = 8.0, host_header: str | None = None) -> MeshFake:
-        link = base.startswith("https://[fe80::")
-        fakes[base] = MeshFake(
-            "root" if link else "satellite",
-            base,
-            {"mac": ROOT_NODE} if link else None,
-            password="own-password" if link else "mesh-password",
-        )
-        return fakes[base]
-
-    monkeypatch.setattr(discover, "HttpTransport", transport)
-    status, _clients, _nodes = discover._collect_miwifi("eth0", [ROOT_NODE])
-    assert status == "ok"
-    root = fakes[f"https://[{ROOT_LL}]"]
-    assert len(root.logins) == 1  # accepted at the first try: no mesh password was spent on it
+    credentials.store(SAT_NODE, "miwifi", "admin", "own-password", make_default=False)
+    mesh = Mesh(monkeypatch, fakelan, reported={"mac": SAT_NODE}, node_password="own-password")
+    status, _clients, _nodes = mesh.collect()
+    node = mesh.link_local_node
+    assert status == "ok" and node is not None
+    assert len(node.logins) == 1  # accepted at the first try: no mesh password was spent on it
 
 
 def test_miwifi_password_hash() -> None:

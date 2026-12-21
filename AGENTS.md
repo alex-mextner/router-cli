@@ -142,7 +142,11 @@ fully typed (mypy strict), zero third-party runtime dependencies.
   timed out or named nothing sends no login. A Xiaomi node reached over its EUI-64 link-local
   address is sent a password only after it is verified (`discover._unverified_node`: the
   neighbour table's MAC and its own init_info / recorded `miwifi_info` agree with the inventory
-  MAC); its own stored login is preferred over the mesh fallback. A session renewal (a second login request in one command) asks the LAN which
+  MAC); its own stored login is preferred, and the shared mesh password goes only to a MAC that
+  a node which logged in with a login stored for it listed this run (`discover._listed_macs`: by
+  MAC, never by address; the inventory alone never qualifies; an own login answered with the
+  wrong-password code (`miwifi.PasswordRejected`) → the shared one once, any other refusal ends
+  the node's turn). A session renewal (a second login request in one command) asks the LAN which
   MAC answers at the address again and refuses anything that is not one of the router's.
 - **Router arguments are selectors.** `--router` / the positional router of `login`, `status`,
   `devices`, `uptime`, `doctor`, `forget`: IP, MAC, name, driver, model; ambiguity is an error

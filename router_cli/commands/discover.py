@@ -43,7 +43,14 @@ from .. import credentials, fingerprint, ha_registry, routers
 from .._errors import NotLoggedInError, RouterCliError
 from .._vendor.netprint import MdnsService, Signals, SsdpDevice, classify
 from ..config import db_path
-from ..drivers.miwifi import TOPO_GRAPH, MiClient, MiWiFi, merge_clients, parse_mesh_nodes
+from ..drivers.miwifi import (
+    TOPO_GRAPH,
+    MiClient,
+    MiWiFi,
+    PasswordRejected,
+    merge_clients,
+    parse_mesh_nodes,
+)
 from ..http import HttpTransport, is_lan_host, unverified_tls_context
 from ..inventory import Inventory, Sighting, now_iso, to_epoch
 from ..lan import mdns, netbios, netinfo, ssdp, sweep
@@ -283,10 +290,26 @@ def _own_login(mac: str) -> tuple[str, str] | None:
     return (user, secret) if secret else None
 
 
+def _listed_macs(
+    nodes: list[dict[str, Any]], view: list[MiClient], own_mac: str | None
+) -> set[str]:
+    """The MACs an authenticated node vouches for as mesh nodes: its own LAN MAC, a MAC its node
+    list gives, and the node each of its clients is associated through (``via``: set by the
+    node's own association tables, not by the client). Never an address: the public
+    ``topo_graph`` names nodes by IPv4 address, and whoever takes that address would be
+    vouched for."""
+    macs = {own_mac} if own_mac else set()
+    macs |= {client.via for client in view if client.via}
+    macs |= {node["mac"] for node in nodes if node.get("mac")}
+    return macs
+
+
 class _MeshCollector:
     """One pass over the nodes of a Xiaomi mesh: what each node answered, which logins a node
-    refused (they are not sent to it a second time in the run) and the first working login,
-    which the other nodes may reuse (the admin password is shared across a mesh)."""
+    refused (they are not sent to it a second time in the run), the first working login (the
+    admin password is shared across a mesh) and which MACs an AUTHENTICATED node listed as mesh
+    nodes. The shared login is offered only to a link-local node on that list: a MAC the
+    inventory merely remembers (anyone can answer init_info under a Xiaomi OUI) gets nothing."""
 
     def __init__(self, timeout: float) -> None:
         self.timeout = timeout
@@ -295,38 +318,98 @@ class _MeshCollector:
         self.errors: list[str] = []
         self.covered: set[str] = set()  # LAN MACs of the nodes already read
         self.refused: set[tuple[str, str]] = set()  # (stored login's MAC, password) a node refused
+        self.stopped: set[str] = set()  # stored logins' MACs refused with a lock / rate limit
+        self.listed: set[str] = set()  # MACs listed by a node that logged in with a stored login
         self.fallback: tuple[str, str] | None = None
 
     def collect(self, targets: list[_MiTarget]) -> None:
+        waiting: list[_MiTarget] = []
         for target in targets:
-            if target.node is None:
+            if target.node is not None:
+                if target.label not in self.covered:  # else: already asked by its address
+                    waiting.append(target)
+            else:
                 self._ask(target, target.key[0] if target.key else "", None)
-                continue
-            if target.label in self.covered:
-                continue  # already asked by its address
-            mac = target.node[0]
-            entry = credentials.entry(mac)
-            ident = entry.mac if entry else mac
-            own = _own_login(mac)
-            if self._login_for(target, ident, own):  # else: no login to try that was not refused
-                self._ask(target, ident, own)
+        for target in self._ask_until_settled(waiting):
+            self.errors.append(
+                f"{target.label}: no node that logged in lists this MAC as a mesh node; "
+                "the shared password was not sent"
+            )
 
-    def _login_for(
-        self, target: _MiTarget, ident: str, own: tuple[str, str] | None
-    ) -> tuple[str, str] | None:
-        if target.key is not None:
-            secret = credentials.password_for(target.key[0], "miwifi", target.key[1])
-            return (target.key[1], secret) if secret else None
-        for candidate in (own, self.fallback):
-            if candidate and (ident, candidate[1]) not in self.refused:
-                return candidate
+    def _ask_until_settled(self, waiting: list[_MiTarget]) -> list[_MiTarget]:
+        """Ask the link-local nodes; the ones nobody has listed (yet) are asked again while a
+        pass reads anything new: a node is listed by one asked later in the list, whatever the
+        order. Returns those still unlisted."""
+        while waiting:
+            unlisted = [t for t in waiting if self._ask_link_local(t, t.node[0] if t.node else "")]
+            if len(unlisted) == len(waiting):
+                break
+            waiting = unlisted
+        return waiting
+
+    def _ask_link_local(self, target: _MiTarget, mac: str) -> bool:
+        """Ask a link-local node. True: nothing was sent only because no node that logged in
+        has listed it (yet)."""
+        entry = credentials.entry(mac)
+        ident = entry.mac if entry else mac
+        if ident in self.stopped:
+            return False  # its login was refused by its address with a lock or a rate limit
+        macs = {mac, *(entry.macs if entry else ())}
+        own = _own_login(mac)
+        if own and (ident, own[1]) in self.refused:
+            own = None  # it refused that one by its address already
+        shared = self._shared_for(ident, macs)
+        if own is None and shared is None:
+            return bool(self.fallback) and not self._is_listed(macs)
+        refused = self._ask(target, ident, own, shared=shared)
+        if refused is not None and own and isinstance(refused, PasswordRejected):
+            refused = self._retry_shared(target, ident, macs)
+        if refused is not None:
+            self.errors.append(f"{target.label}: {refused.what}")
+        return False
+
+    def _retry_shared(
+        self, target: _MiTarget, ident: str, macs: set[str]
+    ) -> NotLoggedInError | None:
+        """The node's own login was answered with the wrong-password code (not a lock, not a
+        refusal to send one): the stale stored login is reported, and the shared login, if an
+        authenticated node vouched for this node, is tried once."""
+        self.errors.append(
+            f"{target.label}: the login stored for this node was rejected "
+            "(`router login --refresh` stores the current one)"
+        )
+        retry = self._shared_for(ident, macs)
+        return self._ask(target, ident, None, shared=retry) if retry else None
+
+    def _is_listed(self, macs: set[str]) -> bool:
+        return bool(macs & self.listed)
+
+    def _shared_for(self, ident: str, macs: set[str]) -> tuple[str, str] | None:
+        """The shared login, when an authenticated node listed this node and the node has not
+        refused it already."""
+        found = self.fallback
+        if found and self._is_listed(macs) and (ident, found[1]) not in self.refused:
+            return found
         return None
 
-    def _ask(self, target: _MiTarget, ident: str, own: tuple[str, str] | None) -> None:
+    def _ask(
+        self,
+        target: _MiTarget,
+        ident: str,
+        own: tuple[str, str] | None,
+        *,
+        shared: tuple[str, str] | None = None,
+    ) -> NotLoggedInError | None:
+        """Ask one node. None: read (or not read for a reason already noted). A login the node
+        refused is returned, not noted: the caller may have a second one to try."""
         handed: list[str] = []
 
         def creds() -> tuple[str, str] | None:
-            found = self._login_for(target, ident, own)
+            if target.key is not None:
+                secret = credentials.password_for(target.key[0], "miwifi", target.key[1])
+                found = (target.key[1], secret) if secret else None
+            else:
+                found = own if own and (ident, own[1]) not in self.refused else shared
             if found:
                 handed.append(found[1])
             return found
@@ -336,23 +419,47 @@ class _MeshCollector:
         try:
             C.require_detected("miwifi", target.label, transport)  # the password goes to a Xiaomi
             if self._unproven(target, driver):
-                return
+                return None
             view = driver.clients()
-            if target.key is not None and self.fallback is None:
-                self.fallback = self._login_for(target, ident, own)
-            if driver.lan_mac:
-                self.covered.add(driver.lan_mac)
-            self.views.append(view)
-            self.nodes.extend(driver.mesh_nodes())
+            self._authenticated(target, driver, view, handed, own)
+            return None
         except NotLoggedInError as exc:
             if handed:
                 self.refused.add((ident, handed[-1]))
-            self.errors.append(f"{target.label}: {exc.what}")
+                if not isinstance(exc, PasswordRejected):
+                    self.stopped.add(ident)  # a lock: not asked again this run, by any address
+            if target.key is not None:
+                self.errors.append(f"{target.label}: {exc.what}")
+                return None
+            return exc
         except RouterCliError as exc:
             self.errors.append(f"{target.label}: {exc.what}")
+            return None
         finally:
             with contextlib.suppress(RouterCliError):
                 driver.end_session()
+
+    def _authenticated(
+        self,
+        target: _MiTarget,
+        driver: MiWiFi,
+        view: list[MiClient],
+        handed: list[str],
+        own: tuple[str, str] | None,
+    ) -> None:
+        """A node logged in and answered: keep its view; what it lists is trusted when it got in
+        with a login stored for it (by its address or its own), not with the shared one."""
+        if target.key is not None and self.fallback is None:
+            secret = credentials.password_for(target.key[0], "miwifi", target.key[1])
+            self.fallback = (target.key[1], secret) if secret else None
+        if driver.lan_mac:
+            self.covered.add(driver.lan_mac)
+        self.views.append(view)
+        nodes = driver.mesh_nodes()  # after the view is kept: a failure here loses only the list
+        stored_login = target.key is not None or bool(own and handed and handed[-1] == own[1])
+        if stored_login:
+            self.listed |= _listed_macs(nodes, view, driver.lan_mac)
+        self.nodes.extend(nodes)
 
     def _unproven(self, target: _MiTarget, driver: MiWiFi) -> bool:
         """Over link-local the password goes to the node that was asked for, once it proved who

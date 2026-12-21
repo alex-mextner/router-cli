@@ -264,11 +264,17 @@ per-client counters. With the mesh's admin password stored, `discover` reads it 
 router login --driver miwifi --host 192.168.31.1 --no-default   # the main mesh node
 ```
 
-One node's password is enough: the admin password is shared across a Xiaomi mesh, and
+The admin password is shared across a Xiaomi mesh, and
 `discover` also asks every other node it knows (over IPv6 link-local, so a node whose IPv4
-address another device answers for is still reached; the password is sent to such a node only
-after it proves it is that node: the neighbour table's MAC and its public `init_info` agree with the
-inventory, else the node is skipped and named) — the root node has IPs, names, connected
+address another device answers for is still reached). Such a node is sent a password only when
+it is verified as the node with that MAC (the neighbour table's MAC and its public `init_info`
+agree with the inventory) and then only (a) the login stored for that node's own MAC, or (b) the
+shared password when a node that logged in with a login stored for it lists its MAC as a mesh
+node (a MAC in its node list, or the node a client is associated through; never an address); the
+inventory alone never qualifies. So a satellite you stored vouches only for itself: to read a
+root that is only reachable over link-local, store a login for the root too (`router login`
+on it). A node that fails either check is skipped and named. This does not defend against a device that
+copies a real node's MAC as well — the same limit every MAC check on a LAN has. The root node has IPs, names, connected
 time and traffic, each node the band and signal of the stations on its own radios. `rssi` is
 an estimate (the firmware reports a signal figure, not dBm); no endpoint gives the link rate.
 

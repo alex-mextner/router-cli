@@ -21,6 +21,7 @@ from typing import Any
 from .. import credentials, drivers, routers
 from .._errors import (
     ConfirmationRequired,
+    LoginRefusedError,
     MissingTargetError,
     NetworkError,
     NotLoggedInError,
@@ -142,11 +143,25 @@ def add_session_arg(g: argparse._ActionsContainer) -> None:
 # to open — unless --keep-session / ROUTER_CLI_KEEP_SESSION asked otherwise. The same record
 # is what explain_failure() looks at when the command failed.
 @dataclass(frozen=True)
+class _StaleLogin:
+    """A stale login is the only one stored for the address a driver was opened at: it is never
+    handed out, and a failure for want of a login should name it (``explain_failure``)."""
+
+    driver_was: str  # the family the stale login was saved for
+    reason: str
+    host: str  # the key it is stored under (`router forget` takes it; a port is part of it)
+    ip: str
+    driver: str
+    detected: bool  # ``driver`` is what GET-only detection named, not a flag or the environment
+
+
+@dataclass(frozen=True)
 class _Opened:
     driver: BaseDriver
     # (driver, where it was named): "--driver", "ROUTER_CLI_DRIVER" or "credentials.json";
     # None when auto-detection chose it
     configured: tuple[str, str] | None
+    stale: _StaleLogin | None = None
 
 
 _OPENED: list[_Opened] = []
@@ -157,11 +172,12 @@ def track(
     driver: BaseDriver,
     args: argparse.Namespace | None = None,
     configured: tuple[str, str] | None = None,
+    stale: _StaleLogin | None = None,
 ) -> BaseDriver:
     global _KEEP_SESSION
     if args is not None and getattr(args, "keep_session", False):
         _KEEP_SESSION = True
-    _OPENED.append(_Opened(driver, configured))
+    _OPENED.append(_Opened(driver, configured, stale))
     return driver
 
 
@@ -315,21 +331,31 @@ def guard_downgrade(
     )
 
 
-def _raise_if_stale(ip: str, driver: str, detected: bool) -> None:
-    """The refusal for a command that needs a login at ``ip`` when the only login stored for
-    the address is a stale one (saved for another device): never tried, and named here, so it
-    is not mistaken for "nothing was ever stored". ``detected``: ``driver`` is what GET-only
-    detection named, not one a flag or the environment chose."""
-    stale = next((e for e in credentials.entries(("stale",)) if e.host == ip), None)
-    if stale is None:
-        return
-    now = f"the box now answers as {driver}" if detected else f"the driver in use is {driver}"
-    user = " --user <name>" if driver in USER_REQUIRED else ""
-    raise NotLoggedInError(
-        what=f"a stored {stale.driver} login for this address is stale: {now}",
+def _stale_login_at(ip: str, driver: str, detected: bool) -> _StaleLogin | None:
+    """The stale login saved for ``ip`` (any port), if there is one."""
+    found = next(
+        (e for e in credentials.entries(("stale",)) if routers.host_part(e.host) == ip), None
+    )
+    return (
+        _StaleLogin(found.driver, found.reason, found.host, ip, driver, detected) if found else None
+    )
+
+
+def _stale_refusal(stale: _StaleLogin) -> NotLoggedInError:
+    """The refusal for a command that needed a login at an address whose only stored login is a
+    stale one (saved for another device): never tried, and named, so it is not mistaken for
+    "nothing was ever stored"."""
+    now = (
+        f"the box now answers as {stale.driver}"
+        if stale.detected
+        else f"the driver in use is {stale.driver}"
+    )
+    user = " --user <name>" if stale.driver in USER_REQUIRED else ""
+    return NotLoggedInError(
+        what=f"a stored {stale.driver_was} login for this address is stale: {now}",
         why=(stale.reason or "it was saved for another device") + "; it is not tried",
-        how=f"run `router login --driver {driver} --host {ip}{user}` to store one for this box "
-        f"(`router forget {ip}` drops the stale one)",
+        how=f"run `router login --driver {stale.driver} --host {stale.ip}{user}` to store one "
+        f"for this box (`router forget {stale.host}` drops the stale one)",
     )
 
 
@@ -364,8 +390,6 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
         found the router; each later one (a renewed session) checks the box again."""
         nonlocal handouts
         found = stored()
-        if found is None and target.entry is None:
-            _raise_if_stale(target.ip, name, detected=configured is None)
         if found and still is not None:
             handouts += 1
             if handouts > 1:
@@ -380,7 +404,8 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
     driver = cls(transport, creds)
     if target.entry:
         driver.pin_flow(target.entry.flow)  # the stored password never goes through a weaker flow
-    return track(driver, args, configured)
+    stale = None if target.entry else _stale_login_at(target.ip, name, detected=configured is None)
+    return track(driver, args, configured, stale)
 
 
 # ── every stored router ──────────────────────────────────────────────────────
@@ -547,6 +572,15 @@ def require_detected(
         raise not_this_box(driver, source, host, found)
 
 
+def _stale_failure(error: NotLoggedInError) -> RouterCliError | None:
+    """No login was handed out at an address whose only stored login is a stale one: name it.
+    A driver's own refusal to send a login (``LoginRefusedError``) is its own message."""
+    if isinstance(error, LoginRefusedError):
+        return None
+    stale = next((o.stale for o in reversed(_OPENED) if o.stale), None)
+    return _stale_refusal(stale) if stale else None
+
+
 def explain_failure(error: RouterCliError) -> RouterCliError | None:
     """The diagnosis to show instead of ``error`` (the dispatcher calls this when a command
     failed), or None to show ``error`` as it is.
@@ -561,6 +595,8 @@ def explain_failure(error: RouterCliError) -> RouterCliError | None:
     Only an answer the driver could not use (``RouterError``) is looked into: a host that did
     not answer (``NetworkError``) is not a wrong driver, and a driver that never asked for
     anything (``NotLoggedInError``) has sent nothing worth a second look."""
+    if isinstance(error, NotLoggedInError):
+        return _stale_failure(error)
     if not isinstance(error, RouterError):
         return None
     for opened in reversed(_OPENED):

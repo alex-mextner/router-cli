@@ -193,6 +193,41 @@ def test_a_stale_refusal_does_not_claim_a_detection_that_never_ran(
     assert "the driver in use is huawei_hg8xxx" in err and "now answers" not in err
 
 
+def test_a_stale_entry_saved_with_a_port_is_named_too(
+    huawei: HuaweiFake, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = credentials.empty()
+    data["stale"][f"{HOST}:8080"] = {"driver": "ubee_evw32c", "username": "admin", "password": "x"}
+    credentials.save_file(data)
+    assert cli.main(["status"]) == 8
+    err = capsys.readouterr().err
+    assert "a stored ubee_evw32c login for this address is stale" in err
+    assert f"`router forget {HOST}:8080`" in err  # the key it is stored under
+
+
+def test_the_stale_entry_is_named_by_the_failure_not_raised_from_the_credentials_callback(
+    huawei: HuaweiFake,
+) -> None:
+    """A driver that treats "no login" as an answer (FRITZ!Box's ``info()``) must still get
+    None from its credentials callback."""
+    import argparse
+
+    from router_cli.commands import _common as C
+
+    data = credentials.empty()
+    data["stale"][HOST] = {"driver": "ubee_evw32c", "username": "admin", "password": "x"}
+    credentials.save_file(data)
+    args = argparse.Namespace(
+        host=None, router=None, selector=None, driver=None, user=None, timeout=8.0,
+        keep_session=False, allow_downgrade=False,
+    )  # fmt: skip
+    try:
+        driver = C.open_driver(args)
+        assert driver.credentials is not None and driver.credentials() is None
+    finally:
+        C.end_sessions()
+
+
 def test_a_vendor_is_not_named_twice() -> None:
     from router_cli import drivers
 
@@ -352,3 +387,30 @@ def test_an_existing_cache_directory_keeps_its_mode(
     monkeypatch.setenv("ROUTER_CLI_CACHE_DIR", str(shared))
     addresses.remember(MAC, HOST, "host")
     assert stat.S_IMODE(shared.stat().st_mode) == 0o1777  # a directory it did not create
+
+
+# ── login --refresh over a typed http:// replaces the https pin, loudly ──────
+def test_login_refresh_over_typed_http_says_it_replaces_the_pin(
+    pinned: HuaweiFake, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("secret\n"))
+    code = cli.main(
+        ["login", "--refresh", "--password-stdin", "--driver", "huawei_hg8xxx",
+         "--host", f"http://{HOST}", "--user", "root"]
+    )  # fmt: skip
+    err = capsys.readouterr().err
+    assert code == 0
+    assert (
+        f"pinned to https://{HOST}" in err and f"http://{HOST}" in err and "REPLACES the pin" in err
+    )
+    entry = credentials.entry(MAC)
+    assert entry is not None and entry.scheme == "http"
+
+
+def test_login_help_documents_that_refresh_replaces_the_pin(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["login", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "REPLACES an https pin" in out and "--allow-downgrade" in out

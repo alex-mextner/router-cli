@@ -407,6 +407,14 @@ def parse_mesh_nodes(topo: dict[str, Any] | None) -> list[dict[str, Any]]:
     return out
 
 
+WRONG_PASSWORD_CODE = 401  # the login answer for a password that is not the node's
+
+
+class PasswordRejected(NotLoggedInError):
+    """The node answered the login with its wrong-password code: the password was tried and is
+    not this node's (any other refusal, a lock or a rate limit, is a plain ``NotLoggedInError``)."""
+
+
 class MiWiFi(BaseDriver):
     name: ClassVar[str] = "miwifi"
     title: ClassVar[str] = "Xiaomi MiWiFi router / mesh (local LuCI JSON API)"
@@ -485,6 +493,15 @@ class MiWiFi(BaseDriver):
                 how="check the admin password (the one for the router's web page)",
             ) from exc
         token = reply.get("token") if isinstance(reply, dict) else None
+        if isinstance(reply, dict) and reply.get("code") in (
+            WRONG_PASSWORD_CODE,
+            str(WRONG_PASSWORD_CODE),
+        ):
+            raise PasswordRejected(
+                what="the Xiaomi router rejected the login",
+                why=f"code {WRONG_PASSWORD_CODE}",
+                how="check the admin password (the one for the router's web page)",
+            )
         if not token or reply.get("code") not in (0, "0"):
             raise NotLoggedInError(
                 what="the Xiaomi router rejected the login",

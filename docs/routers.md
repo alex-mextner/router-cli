@@ -35,7 +35,10 @@ Each entry also records `scheme` (and `port`, when not the default) of the endpo
 succeeded on, e.g. `"scheme": "https", "port": 8443`: the address moves, the endpoint does not.
 Every later command (and `diagnose`) uses it. **A stored https router is never asked over plain
 http**: if it does not answer, the command refuses and says so (a Basic / base64 password would
-travel in the clear); an explicit `--host http://...` is the user's own choice.
+travel in the clear). A typed `--host http://...` / `ROUTER_CLI_HOST=http://...` does not beat the
+pin: it is refused unless `--allow-downgrade` is given (said on stderr). `router login --refresh` /
+`--password-stdin` with a typed `http://` host is the one way to REPLACE the pin: the new login is
+stored with http, and stderr names the old and the new endpoint before the password is sent.
 
 Two more optional fields are written by `router login`, and ignored when absent, unknown or
 malformed: `flow` (the login flow the family offered when the password was accepted; only ASUSWRT
