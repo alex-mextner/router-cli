@@ -247,11 +247,25 @@ def _item_of(c: routers.Candidate) -> Item:
     )
 
 
+def _upgraded_base(asked: str, transport: Any) -> str:
+    """``asked``, or the https base of the same host that ``transport`` was redirected to."""
+    asked_parts = urlsplit(asked)
+    used = str(getattr(transport, "base_url", "") or asked)
+    used_parts = urlsplit(used)
+    upgraded = (
+        asked_parts.scheme == "http"
+        and used_parts.scheme == "https"
+        and used_parts.hostname == asked_parts.hostname
+    )
+    return used if upgraded else asked
+
+
 def _raw_item(host: str, source: str, timeout: float) -> Item:
     """A raw address: its MAC is learned and the GET-only probes are asked (an unreachable
     host is a NetworkError here, before any prompt)."""
     target = routers.raw_target(host, source)
-    found = drivers.detect(_world.WORLD.transport(target.base, timeout))
+    transport = _world.WORLD.transport(target.base, timeout)
+    found = drivers.detect(transport)
     return Item(
         ip=target.ip,
         mac=target.mac,
@@ -259,7 +273,9 @@ def _raw_item(host: str, source: str, timeout: float) -> Item:
         found=found,
         host_from=source,
         gateway=target.ip == _world.WORLD.gateway(),
-        base=target.base,
+        # where the probes ended up: a router that redirects http to https is asked over https
+        # from here on, not over the http address that was typed
+        base=_upgraded_base(target.base, transport),
     )
 
 
@@ -626,9 +642,7 @@ def _own_macs(item: Item, info: Any) -> list[str]:
 def _endpoint_of(item: Item, driver: Any) -> tuple[str, int]:
     """(scheme, port) the login just succeeded on: what was asked, or the https the transport
     upgraded to on its own (a router that redirects http to https is an https router)."""
-    asked = urlsplit(item.endpoint)
-    used = urlsplit(str(getattr(driver.transport, "base_url", "") or item.endpoint))
-    chosen = used if asked.scheme == "http" and used.scheme == "https" else asked
+    chosen = urlsplit(_upgraded_base(item.endpoint, driver.transport))
     return chosen.scheme or "http", chosen.port or 0
 
 

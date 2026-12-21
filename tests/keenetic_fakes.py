@@ -51,6 +51,8 @@ class FixedAuth:
         raise error(401, self.headers)
 
     def send(self, request: HttpRequest) -> str:
+        if request.kind == "read":
+            return self.get(request.path)
         raise AssertionError("nothing may be sent")
 
 
@@ -135,24 +137,11 @@ class KeeneticFake:
         return json.dumps(self.static)
 
     def send(self, request: HttpRequest) -> str:
+        if request.kind == "read":  # ``sent`` lists what changes state: logins and writes
+            return self.get(request.path)
         self.sent.append(request)
         if request.kind == "login":
-            self.logins += 1
-            if self.login_exception is not None:
-                raise self.login_exception
-            if self.login_status is not None:
-                raise error(self.login_status)
-            if self.login_noop:
-                return "<html>sign in</html>"
-            body = request.json_body
-            md5 = hashlib.md5(
-                f"{self.user}:{REALM}:{self.password}".encode(), usedforsecurity=False
-            ).hexdigest()
-            expected = hashlib.sha256((CHALLENGE + md5).encode()).hexdigest()
-            if body.get("login") == self.user and body.get("password") == expected:
-                self.authed = True
-                return "{}"
-            raise error(401)
+            return self._login(request)
         if request.kind == "write":
             if not self.authed:
                 raise error(401)
@@ -160,6 +149,24 @@ class KeeneticFake:
                 self._apply(request.json_body)
             return self.write_answer
         return self.get(request.path)
+
+    def _login(self, request: HttpRequest) -> str:
+        self.logins += 1
+        if self.login_exception is not None:
+            raise self.login_exception
+        if self.login_status is not None:
+            raise error(self.login_status)
+        if self.login_noop:
+            return "<html>sign in</html>"
+        body = request.json_body
+        md5 = hashlib.md5(
+            f"{self.user}:{REALM}:{self.password}".encode(), usedforsecurity=False
+        ).hexdigest()
+        expected = hashlib.sha256((CHALLENGE + md5).encode()).hexdigest()
+        if body.get("login") == self.user and body.get("password") == expected:
+            self.authed = True
+            return "{}"
+        raise error(401)
 
     def _apply(self, commands: list[dict[str, object]]) -> None:
         for command in commands:

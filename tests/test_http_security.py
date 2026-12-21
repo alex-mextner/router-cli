@@ -5,9 +5,7 @@ another host name for the same loopback server."""
 from __future__ import annotations
 
 import http.server
-import shutil
 import ssl
-import subprocess
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -222,23 +220,6 @@ def two_hosts_one_tls(
         thread.join(timeout=5)
 
 
-@pytest.fixture(scope="module")
-def cert(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str]:
-    """A throwaway self-signed certificate for 127.0.0.1 (the transport does not verify LAN
-    addresses); created at test time so no key material lives in the repository."""
-    if shutil.which("openssl") is None:
-        pytest.skip("openssl is needed to make a throwaway certificate")
-    folder = tmp_path_factory.mktemp("tls")
-    crt, key = str(folder / "crt.pem"), str(folder / "key.pem")
-    subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-         "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
-         "-keyout", key, "-out", crt],
-        check=True, capture_output=True,
-    )  # fmt: skip
-    return crt, key
-
-
 def test_a_get_is_replayed_over_the_same_host_upgrade(
     monkeypatch: pytest.MonkeyPatch, cert: tuple[str, str]
 ) -> None:
@@ -297,14 +278,29 @@ def test_only_a_plain_get_is_replayed_over_the_upgrade_unmarked(
     assert ss.log == [] and transport.base_url == router
 
 
-def test_a_strict_request_is_never_upgraded(
+def test_a_strict_plain_get_follows_the_hosts_own_upgrade(
     monkeypatch: pytest.MonkeyPatch, cert: tuple[str, str]
 ) -> None:
+    """``same_origin_only`` is about ANOTHER host's answer: the router's own http -> https
+    redirect is not that, and a plain GET is replayed as for any request."""
+    with two_hosts_one_tls(monkeypatch, cert) as (router, _, secure, ss):
+        transport = HttpTransport(router)
+        assert transport.send(HttpRequest("GET", "/go", same_origin_only=True)) == "ok"
+        assert transport.base_url == secure
+    assert ss.log[-1]["path"] == "/go"
+
+
+def test_a_strict_request_with_a_credential_is_not_upgraded_unmarked(
+    monkeypatch: pytest.MonkeyPatch, cert: tuple[str, str]
+) -> None:
+    strict = HttpRequest(
+        "GET", "/go", same_origin_only=True, headers=(("Authorization", "Basic c2VjcmV0"),)
+    )
     with (
         two_hosts_one_tls(monkeypatch, cert) as (router, _, secure, ss),
         pytest.raises(NetworkError) as exc,
     ):
-        HttpTransport(router).send(HttpRequest("GET", "/go", same_origin_only=True))
+        HttpTransport(router).send(strict)
     assert ss.log == [] and f"--host {secure}" in exc.value.how
 
 

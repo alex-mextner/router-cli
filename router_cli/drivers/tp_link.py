@@ -75,7 +75,7 @@ from .._errors import (
     internal,
     unsupported,
 )
-from ..http import DryRunTransport, HttpRequest, HttpTransport, Kind, Transport
+from ..http import DryRunTransport, HttpRequest, HttpTransport, Kind, Transport, redact_url
 from ..models import (
     Device,
     Lease,
@@ -114,7 +114,6 @@ LEGACY_ANCHORS = {
     "AssignedIpAddrListRpm.htm": "DHCPDynPara",
     "FixMapCfgRpm.htm": "DHCPStaticPara",
 }
-_SESSION_IN_TEXT = re.compile(r";stok=[0-9A-Za-z]+|/[A-Za-z]{16}/userRpm/")
 SESSION_GONE_CODES = frozenset({"timeout", "not login", "login required", "session timeout"})
 
 # The web UI's script names: what the unauthenticated SPA shell carries.
@@ -153,13 +152,6 @@ class Detected:
     model: str
 
 
-def _redact(text: str) -> str:
-    """``text`` without the session it may carry in a URL."""
-    return _SESSION_IN_TEXT.sub(
-        lambda m: ";stok=<session>" if m.group(0).startswith(";") else "/<session>/userRpm/", text
-    )
-
-
 def _cookie_domain(host: str) -> str:
     """The domain a jar matches ``host`` against: a single-label name is ``name.local`` to it."""
     return host if "." in host or ":" in host else f"{host}.local"
@@ -168,7 +160,7 @@ def _cookie_domain(host: str) -> str:
 def _shown(text: Any, limit: int = 100) -> str:
     """Router-supplied text for an error line: printable only, short, without a session."""
     clean = "".join(c if c.isprintable() else " " for c in str(text))
-    return _redact(clean.strip())[:limit]
+    return redact_url(clean.strip())[:limit]
 
 
 def _escaped(text: str) -> str:
@@ -524,7 +516,9 @@ class TpLink(BaseDriver):
         try:
             return self.transport.send(request)
         except RouterError as exc:
-            raise RouterError(what=_redact(exc.what), why=_redact(exc.why), how=exc.how) from None
+            raise RouterError(
+                what=redact_url(exc.what), why=redact_url(exc.why), how=exc.how
+            ) from None
 
     # ── modern UI: login ─────────────────────────────────────────────────────
     def _plain(self, form: str) -> Any:

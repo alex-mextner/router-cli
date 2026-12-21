@@ -81,11 +81,12 @@ FRITZ! documents as the device MAC, is used.
 * **No mesh topology.** `X_AVM-DE_GetMeshListPath` points at a separate mesh-topology
   document; it is not read.
 * **Signal strength is not shown as dBm.** TR-064 reports a 0..100 value.
-* **A SOAP fault that arrives with HTTP 500 loses its text.** `HttpTransport` keeps no body for
-  an HTTP error and UPnP answers faults with 500. The documented "Unauthenticated" challenge is
-  an HTTP 200 on the traces public write-ups show; a box that answers it with 500 fails the login
-  with the transport's "answered HTTP 500". Exposing the body of an HTTP error in `http.py`
-  would let the driver read it. [INFERENCE: not seen on a real box.]
+* **A SOAP fault that arrives with HTTP 500** is read: every TR-064 request sets
+  `keep_error_body`, and a 500 whose body is a SOAP fault or login challenge is parsed like a
+  200's (a fault is a `Tr064Fault` with its `errorCode`, the "Unauthenticated" challenge is
+  answered). A 500 with any other body (an HTML error page, even well-formed XML), and 401/503,
+  surface as "<service>:<action> failed". [INFERENCE: which status a real box uses for the
+  challenge is not seen here.]
 * FRITZ!Repeater / Powerline units answer `/jason_boxinfo.xml` too and are detected as
   `fritzbox`, under their own model name (`FRITZ!Repeater 6000`). A model naming a repeater or
   Powerline unit is not treated as a router, whatever services it lists: `router status` has no

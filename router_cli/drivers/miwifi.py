@@ -99,7 +99,6 @@ import http.client
 import ipaddress
 import json
 import random
-import re
 import threading
 import time
 import urllib.parse
@@ -108,7 +107,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from .._errors import NetworkError, NotLoggedInError, RouterCliError, RouterError, UsageError
-from ..http import HttpRequest, HttpTransport, Transport, is_lan_host, normalize_base
+from ..http import (
+    HttpRequest,
+    HttpTransport,
+    Transport,
+    is_lan_host,
+    normalize_base,
+    redact_url,
+)
 from ..mesh.admin import parse_admin
 from ..mesh.findings import assess
 from ..mesh.known import known_mesh_nodes
@@ -140,7 +146,6 @@ LOGIN = "/cgi-bin/luci/api/xqsystem/login"
 BANDS = {0: None, 1: "2.4", 2: "5", 3: "2.4", 6: "5", 7: "6"}
 WIFI_INDEX_BANDS = {1: "2.4", 2: "5", 3: "2.4"}
 NOISE_FLOOR_DBM = -95
-TOKEN_RE = re.compile(r";stok=[0-9a-fA-F]+")
 
 
 @dataclass
@@ -469,6 +474,7 @@ class MiWiFi(BaseDriver):
                 ("nonce", nonce),
             ),
             secret_fields=frozenset({"password"}),
+            replay_on_upgrade=True,
         )
         try:
             reply = json.loads(self.transport.send(request))
@@ -525,7 +531,7 @@ class MiWiFi(BaseDriver):
                 text = self.transport.get(f"/cgi-bin/luci/;stok={token}/api/{path}")
             except RouterError as exc:
                 raise RouterError(
-                    what=TOKEN_RE.sub(";stok=<token>", exc.what), why=exc.why, how=exc.how
+                    what=redact_url(exc.what), why=redact_url(exc.why), how=exc.how
                 ) from None
             try:
                 data = json.loads(text)

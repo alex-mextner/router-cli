@@ -49,11 +49,10 @@ WHAT IT CANNOT DO
       DHCP pool, the router address and an IP-only ``ReservedAddresses`` list), so there is
       no documented static-lease write to plan.
     * The mesh topology (``X_AVM-DE_GetMeshListPath``) is a separate document and is not read.
-    * ``HttpTransport`` raises on every HTTP error and keeps no body, but UPnP answers a SOAP
-      fault with HTTP 500. A fault that comes with HTTP 200 is parsed (``Tr064Fault``); one
-      that comes with 500 surfaces as the transport's "answered HTTP 500". The documented
-      "Unauthenticated" challenge is an HTTP 200 on the firmware traces public write-ups
-      show [INFERENCE]; if a box answers it with 500, login fails with that message.
+    * UPnP answers a SOAP fault with HTTP 500. ``HttpTransport`` raises on every HTTP error,
+      so ``_post`` asks for the error body (``keep_error_body``) and parses a 500's SOAP
+      document like a 200's: a fault is a ``Tr064Fault``, a challenge is answered. A 500 whose
+      body is not SOAP, and any other error status, surfaces as "<action> failed".
     * A FRITZ!Repeater / Powerline unit is detected too (it answers boxinfo); it is labelled by
       its model, and the router-only reads (WAN, router address, DHCP leases, the ``lan`` and
       ``dhcp`` areas) are skipped for it instead of sending requests to services it does not list.
@@ -80,7 +79,7 @@ from .._errors import (
     RouterError,
     unsupported,
 )
-from ..http import HttpRequest, Transport
+from ..http import HttpRequest, HttpStatusError, Transport
 from ..models import (
     Device,
     Lease,
@@ -354,6 +353,19 @@ def parse_reply(text: str) -> Reply:
     return Reply(values=child_values(first), challenge=challenge, fault=None)
 
 
+def _fault_reply(exc: HttpStatusError) -> Reply | None:
+    """The SOAP fault or login challenge an HTTP 500 carries (UPnP sends a fault that way), or
+    None when the error is another status or its body is anything else: an error page that
+    happens to be well-formed XML is not an answer."""
+    if exc.status != 500 or not exc.body:
+        return None
+    try:
+        reply = parse_reply(exc.body)
+    except RouterError:
+        return None
+    return reply if reply.fault or reply.challenge else None
+
+
 class Tr064Fault(RouterError):
     """A UPnP error the box answered an action with (``errorCode``)."""
 
@@ -560,17 +572,27 @@ class FritzBox(BaseDriver):
             kind="read",
             headers=(("SOAPAction", f'"{service_type}#{action}"'),),
             envelope=envelope(service_type, action, args, self._header(creds)),
+            keep_error_body=True,
         )
         try:
             text = self.transport.send(request)
+        except HttpStatusError as exc:
+            fault = _fault_reply(exc)
+            if fault is not None:
+                return fault
+            raise self._post_failed(service, action, exc) from exc
         except RouterError as exc:
-            raise RouterError(
-                what=f"{service}:{action} failed",
-                why=exc.what,
-                how="HTTP 500 is a SOAP fault whose text router-cli cannot read; HTTP 401/503 "
-                "means the box wants HTTP digest or is rate-limiting logins. " + TR064_OFF_HINT,
-            ) from exc
+            raise self._post_failed(service, action, exc) from exc
         return parse_reply(text)
+
+    @staticmethod
+    def _post_failed(service: str, action: str, exc: RouterError) -> RouterError:
+        return RouterError(
+            what=f"{service}:{action} failed",
+            why=exc.what,
+            how="HTTP 401/503 means the box wants HTTP digest or is rate-limiting logins; "
+            "HTTP 500 is a SOAP fault the box sent without a readable body. " + TR064_OFF_HINT,
+        )
 
     def _adopt(self, challenge: Challenge | None) -> None:
         """Keep the nonce the box announced (every answer carries the next one)."""

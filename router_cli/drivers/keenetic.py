@@ -625,7 +625,8 @@ class Keenetic(BaseDriver):
         """The login challenge of ``GET /auth`` (a 401). Anything else is not a login this
         driver can complete, and no password is sent."""
         try:
-            self.transport.get(AUTH)
+            # a challenge from another origin must not be answered with a real login attempt
+            self.transport.send(HttpRequest("GET", AUTH, same_origin_only=True))
         except HttpStatusError as exc:
             found = read_challenge(exc)
             if found is None:

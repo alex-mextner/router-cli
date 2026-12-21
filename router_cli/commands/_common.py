@@ -13,6 +13,7 @@ import io
 import json
 import os
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -288,17 +289,31 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
         raise
     if target.pinned:
         _guard_first_contact(transport, target.base)
-    if target.entry:
-        _verify_relogins(transport, target.ip, target.entry.macs)
+    still = _StillTheRouter(target.ip, target.entry.macs) if target.entry else None
+    if still is not None:
+        _verify_relogins(transport, still)
     cls = drivers.get(name)
     user = resolve_user(args, target.entry, name)
     mac = target.entry.mac if target.entry else ""
 
-    def creds() -> tuple[str, str] | None:
+    def stored() -> tuple[str, str] | None:
         secret = credentials.password_for(mac, name, user) if mac and user else None
         return (user, secret) if secret else None
 
-    if configured and creds() and getattr(args, "_driver_verified", None) != name:
+    handouts = 0
+
+    def creds() -> tuple[str, str] | None:
+        """The stored login, for the driver. The first handout follows the identity check that
+        found the router; each later one (a renewed session) checks the box again."""
+        nonlocal handouts
+        found = stored()
+        if found and still is not None:
+            handouts += 1
+            if handouts > 1:
+                still.confirm()
+        return found
+
+    if configured and stored() and getattr(args, "_driver_verified", None) != name:
         # a stored password is sent only to a box detection names as this driver; a driver
         # chosen by detection just now has been asked already
         require_detected(name, credentials.host_key(target.base), transport, configured[1])
@@ -532,11 +547,46 @@ def _guard_first_contact(transport: Any, base: str) -> None:
         setattr(transport, name, guarded(getattr(transport, name)))
 
 
-def _verify_relogins(transport: Any, ip: str, macs: Sequence[str]) -> None:
-    """A session that ended mid-command is renewed by logging in AGAIN, at the address this
-    command resolved a while ago. The first login follows the identity check that found the
-    router; each later one asks the LAN again which MAC answers at ``ip`` and refuses to send
-    the stored password to anything that is not one of the router's."""
+# How long one successful look at the address stands for the next ones.
+CONFIRMED_FOR_S = 5.0
+
+
+class _StillTheRouter:
+    """Asks the LAN which MAC answers at ``ip`` and refuses unless it is one of the router's.
+
+    The identity check that found the router (``resolve_target``) covers the FIRST time the
+    stored password is handed out and the first login. A session that ends mid-command is
+    renewed later, at an address resolved a while ago, and a same-model box that took the address
+    meanwhile would pass the driver's own look at the page: so every later handout
+    (``creds()``) and every later login request asks again. One look is good for
+    ``CONFIRMED_FOR_S`` seconds, so a handout and the login request it is for share one probe, and
+    a driver that asks for its credentials on every action (FRITZ!Box signs each request) does not
+    probe the LAN on every one."""
+
+    def __init__(self, ip: str, macs: Sequence[str]) -> None:
+        self.ip, self.macs = ip, macs
+        self._confirmed_at = float("-inf")
+
+    def confirm(self) -> None:
+        if time.monotonic() - self._confirmed_at < CONFIRMED_FOR_S:
+            return
+        here = _world.WORLD.mac_at(self.ip)
+        if here is None or here not in self.macs:
+            # not a RouterError: drivers rewrite those as "bad password"
+            raise MissingTargetError(
+                what=f"{self.ip} no longer answers as the router this login belongs to"
+                + (f" (it is {here} now)" if here else " (nothing answers there)"),
+                why="the stored password is about to be used again, and sending it to whatever "
+                "answers at that address now could hand it to another device",
+                how="run the command again (the router is found by its MAC); "
+                "`router login` stores a login for a new box",
+            )
+        self._confirmed_at = time.monotonic()
+
+
+def _verify_relogins(transport: Any, still: _StillTheRouter) -> None:
+    """A session that ended mid-command is renewed by logging in AGAIN: every login request
+    after the first is refused unless the box answering is still the router's."""
     logins = 0
     send = transport.send
 
@@ -545,17 +595,7 @@ def _verify_relogins(transport: Any, ip: str, macs: Sequence[str]) -> None:
         if request.kind == "login":
             logins += 1
             if logins > 1:
-                here = _world.WORLD.mac_at(ip)
-                if here is None or here not in macs:
-                    # not a RouterError: drivers rewrite those as "bad password"
-                    raise MissingTargetError(
-                        what=f"{ip} no longer answers as the router this login belongs to"
-                        + (f" (it is {here} now)" if here else " (nothing answers there)"),
-                        why="the session ended and logging in again would send the stored "
-                        "password to whatever answers at that address now",
-                        how="run the command again (the router is found by its MAC); "
-                        "`router login` stores a login for a new box",
-                    )
+                still.confirm()
         return str(send(request, *args, **kwargs))
 
     setattr(transport, "send", checked)  # noqa: B010 - the instance's own method, wrapped

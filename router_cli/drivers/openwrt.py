@@ -219,7 +219,9 @@ class OpenWrt(BaseDriver):
             NULL_SESSION, "session", "login", {"username": user, "password": password}
         )
         try:
-            data = self._rpc(HttpRequest("POST", "/ubus", kind="login", json_body=body))
+            data = self._rpc(
+                HttpRequest("POST", "/ubus", kind="login", json_body=body, replay_on_upgrade=True)
+            )
         except RouterError as exc:
             raise NotLoggedInError(
                 what="OpenWrt rejected the login",
@@ -244,6 +246,7 @@ class OpenWrt(BaseDriver):
                 "/ubus",
                 kind="read",
                 json_body=self._envelope(self._session(), obj, method, args or {}),
+                replay_on_upgrade=True,
             )
             try:
                 return self._rpc(request)

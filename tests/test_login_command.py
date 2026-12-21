@@ -85,6 +85,26 @@ def test_it_looks_at_the_gateway_before_it_asks_for_the_password(
     assert (lan.logins, lan.logouts) == (1, 1)  # the session that proved it was closed again
 
 
+def test_a_login_goes_to_the_https_address_the_probes_were_upgraded_to(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan, prompt: Prompt
+) -> None:
+    class Upgrading(HuaweiFake):
+        """Redirects http to https at the first look, as ``HttpTransport`` does."""
+
+        def get(self, path: str) -> str:
+            self.base_url = self.base_url.replace("http://", "https://")
+            return super().get(path)
+
+    fakelan.add(HOST, MAC, Upgrading())
+    fakelan.gateway_ip = HOST
+    monkeypatch.setattr(doctor, "default_gateway", lambda: "")
+    assert cli.main(ARGV) == 0
+    assert fakelan.bases[0] == f"http://{HOST}"  # what was typed: the look
+    assert fakelan.bases[1:] and all(b == f"https://{HOST}" for b in fakelan.bases[1:])
+    entry = credentials.entry(MAC)
+    assert entry is not None and entry.scheme == "https"
+
+
 @pytest.mark.parametrize(
     ("setup", "code", "words"),
     [

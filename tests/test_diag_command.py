@@ -3,6 +3,7 @@ what --no-active sends, and the adapter to the stored credentials and sibling mo
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from dataclasses import dataclass, field
 from datetime import date
@@ -383,6 +384,44 @@ def test_a_stored_credential_adds_the_gateways_own_readout(
         "wifi-5g",
         "end",
     ]  # one detection GET, one login, logged out
+
+
+def test_a_login_whose_status_carries_no_uptime_still_counts_as_an_authenticated_read(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    store_credentials(monkeypatch, fakelan)
+    with_uptime = FakeOnt.status
+
+    def without_uptime(self: FakeOnt) -> Status:
+        return dataclasses.replace(with_uptime(self), uptime_s=None)
+
+    monkeypatch.setattr(FakeOnt, "status", without_uptime)
+    contributed = Contributed()
+    status = diagnose._read_devices(make_host_facts(), contributed, login=True)
+    assert status.status == "ran" and "Fakewei HG-TEST" in status.detail
+    assert [d.uptime_s for d in contributed.devices] == [None]
+
+
+def test_a_mesh_node_known_only_from_its_public_answers_is_not_a_stored_credential_read(
+    monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan
+) -> None:
+    """A node's mode comes from the public ``init_info``: its report is no proof of a login."""
+    store_credentials(monkeypatch, fakelan, password=None)
+    contributed = Contributed()
+    contributed.devices.append(
+        DeviceReport(
+            address="192.0.2.20",
+            role="mesh-node",
+            label="Xiaomi node at 192.0.2.20",
+            driver="miwifi",
+            mode="access point",
+        )
+    )
+    status = diagnose._read_devices(make_host_facts(), contributed, login=True)
+    assert status.status == "skipped" and "no credential is stored" in status.detail
+    contributed.devices[0] = dataclasses.replace(contributed.devices[0], uptime_s=3600)
+    status = diagnose._read_devices(make_host_facts(), contributed, login=True)
+    assert status.status == "ran" and "Xiaomi node" in status.detail  # an admin read
 
 
 def test_a_refused_login_is_one_attempt_and_a_degraded_status_not_a_failure(

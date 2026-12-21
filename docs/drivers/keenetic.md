@@ -39,6 +39,9 @@ A session lasts 300 seconds idle; the driver logs in again once when a read is r
 - **A login is verified before it is stored.** A 200 to the login POST is not trusted: the driver then
   needs `GET /auth` to stop asking for a login and `/rci/show/version` to return the version record, otherwise `router login` stores nothing. An address
   whose `/auth` answers 200 without a challenge is refused (no password can be verified there).
+- **The challenge must come from the router that was asked.** `GET /auth` is sent `same_origin_only`:
+  a redirect to another origin is refused, so another host's 401 can never be answered with a real
+  login. The router's own http->https redirect of that bodiless GET is followed.
 - **One attempt.** The router blocks an address for a while after repeated failed logins, so a
   command sends one login request and never retries.
 - **KeeneticOS 5.2+ `ndw4`.** Newer firmware adds a second scheme (SCRAM over SHA3-512 with Argon2id)

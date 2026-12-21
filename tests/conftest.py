@@ -4,6 +4,8 @@ inventory. A test that needs routers adds them to the ``fakelan`` fixture."""
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -28,3 +30,20 @@ def fakelan(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeLan:
     monkeypatch.setattr(world, "WORLD", fake)
     monkeypatch.setattr(routers, "_HEALED", set())
     return fake
+
+
+@pytest.fixture(scope="module")
+def cert(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str]:
+    """A throwaway self-signed certificate for 127.0.0.1 (the transport does not verify LAN
+    addresses); created at test time so no key material lives in the repository."""
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl is needed to make a throwaway certificate")
+    folder = tmp_path_factory.mktemp("tls")
+    crt, key = str(folder / "crt.pem"), str(folder / "key.pem")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+         "-keyout", key, "-out", crt],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    return crt, key

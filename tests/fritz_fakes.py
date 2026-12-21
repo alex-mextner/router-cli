@@ -16,7 +16,7 @@ from typing import Any, ClassVar
 from helpers import FIXTURES
 
 from router_cli._errors import NetworkError, RouterError
-from router_cli.http import HttpRequest, check_path
+from router_cli.http import HttpRequest, HttpStatusError, check_path
 
 FRITZ = FIXTURES / "fritzbox"
 BASE = "http://192.168.0.1"
@@ -70,6 +70,9 @@ class FritzFake:
         self.rejected_auths = 0
         self.faults: dict[tuple[str, str], int] = {}
         self.http_errors: dict[tuple[str, str], str] = {}
+        # UPnP sends a SOAP fault (and the Unauthenticated challenge) with HTTP 500: like the
+        # real transport, the body reaches the driver only when the request asked to keep it
+        self.faults_as_http_500 = False
         self.overrides: dict[tuple[str, str], Any] = {}
         description = description or (FRITZ / "tr64desc.xml").read_text()
         self.description = description
@@ -131,6 +134,18 @@ class FritzFake:
         return self._wrap(header, body)
 
     def send(self, request: HttpRequest) -> str:
+        text = self._answer(request)
+        if self.faults_as_http_500 and "<s:Fault>" in text:
+            raise HttpStatusError(
+                what=f"POST {BASE}{request.path} answered HTTP 500",
+                why="Internal Server Error",
+                how="",
+                status=500,
+                body=text if request.keep_error_body else "",
+            )
+        return text
+
+    def _answer(self, request: HttpRequest) -> str:
         self.sent.append(request)
         assert request.method == "POST" and request.kind == "read"
         assert request.content_type == 'text/xml; charset="utf-8"'

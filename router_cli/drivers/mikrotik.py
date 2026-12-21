@@ -165,11 +165,18 @@ class MikroTik(BaseDriver):
             raise
 
     def _require_credentials_matter(self) -> None:
-        """The same question without credentials must be refused. The transport follows a
-        redirect and strips the ``Authorization`` header when it leaves the origin that was
-        asked, so an answer that does not depend on the header can be another host's: only the
-        origin that received the credentials may accept them and refuse their absence."""
-        bare = HttpRequest("GET", IDENTITY, kind="login", headers=(("Accept", "application/json"),))
+        """The same question without credentials must be refused. Every request refuses a redirect
+        to another origin (``same_origin_only``), so this is the second layer: a host that
+        answers the identity question whatever the ``Authorization`` header says (a proxy or
+        captive page in front of the router) is not checking credentials, and is not the router
+        that was asked."""
+        bare = HttpRequest(
+            "GET",
+            IDENTITY,
+            kind="login",
+            headers=(("Accept", "application/json"),),
+            same_origin_only=True,
+        )
         try:
             self.transport.send(bare)
         except RouterError as exc:
@@ -178,7 +185,7 @@ class MikroTik(BaseDriver):
             raise _translate(exc, self.host) from exc
         raise RouterError(
             what="the host answered without credentials, so it is not the router that was asked",
-            why="a login that was redirected to another origin loses its Authorization header",
+            why="a RouterOS REST API refuses a request without credentials",
             how=f"check the address (`--host {_bare(self.host)}`) and that no redirect "
             "or proxy sits in front of the router",
         )
@@ -190,7 +197,11 @@ class MikroTik(BaseDriver):
         self, method: str, path: str, kind: Kind, body: dict[str, Any] | None = None
     ) -> HttpRequest:
         headers = (("Authorization", self._authorization()), ("Accept", "application/json"))
-        return HttpRequest(method, path, kind=kind, json_body=body, headers=headers)
+        # a redirect to another origin is refused, never followed: the login is verified by the
+        # answer of the host that was asked, and a foreign host's JSON must not count as it
+        return HttpRequest(
+            method, path, kind=kind, json_body=body, headers=headers, same_origin_only=True
+        )
 
     def _get(self, path: str, kind: Kind = "read") -> Any:
         request = self._request("GET", path, kind)

@@ -35,9 +35,8 @@ HTTPS ON THE LAN
     redirect's say-so) unless the driver marked it ``replay_on_upgrade``: it fails with a
     ``NetworkError`` naming the ``https://`` address. Only a plain GET/HEAD with no body and no
     driver header is replayed unmarked: a header may carry a credential (``Authorization``) or a
-    session path token (``Referer``), a body a password, a non-GET a write. A ``same_origin_only``
-    request is never upgraded. An upgrade is accepted only from a chain that never left the
-    router's own origin. Certificates
+    session path token (``Referer``), a body a password, a non-GET a write. An upgrade is accepted
+    only from a chain that never left the router's own origin. Certificates
     of PRIVATE / link-local addresses are not verified (there is no CA for a router's LAN
     address); any other host is verified as usual.
 
@@ -47,7 +46,8 @@ REDIRECTS TO ANOTHER ORIGIN
     carrying only the User-Agent. No ``Authorization``, ``Referer``, cookie or other driver
     header goes along, and nothing the other origin sets is stored. A request marked
     ``same_origin_only`` refuses such a redirect instead (a driver that takes the answer for the
-    router's own must not read another origin's). From an unverified LAN HTTPS connection a
+    router's own must not read another origin's); the router's own http -> https upgrade is not
+    "another origin" and follows the replay rules above. From an unverified LAN HTTPS connection a
     redirect to a non-LAN HTTPS host is refused: the exemption is for LAN addresses only.
 
 SESSION COOKIES (opt-in)
@@ -591,15 +591,11 @@ class HttpTransport:
         carries_state = (
             request.method not in ("GET", "HEAD") or bool(request.body()) or bool(request.headers)
         )
-        if request.same_origin_only or (carries_state and not request.replay_on_upgrade):
+        if carries_state and not request.replay_on_upgrade:
             raise NetworkError(
                 what=f"{self.base_url} answered {request.method} {redact_url(request.path)} "
                 "with a redirect to HTTPS",
-                why=(
-                    "this request is not sent to another origin"
-                    if request.same_origin_only
-                    else "the request carries credentials or changes state and was not re-sent"
-                ),
+                why="the request carries credentials or changes state and was not re-sent",
                 how=f"use the router's https:// address (`--host https://{authority}`)",
             ) from None
         return f"https://{authority}"

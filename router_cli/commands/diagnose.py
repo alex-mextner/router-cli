@@ -381,7 +381,10 @@ def _read_devices(facts: Facts, contributed: Contributed, login: bool) -> CheckS
         report, problem = None, f"gateway {facts.gateway}: {exc.what}{fix}"
     if report is not None:
         contributed.devices.insert(0, report)
-    read = [d.label for d in contributed.devices if d.uptime_s is not None]
+    # A gateway report exists only after `status()` answered with the stored login: a driver
+    # whose status has no uptime (TP-Link) still logged in and read. A mesh node's report can come
+    # from the node's public answers, so only an uptime (an admin session) counts for it.
+    read = [d.label for d in contributed.devices if d.role == "gateway" or d.uptime_s is not None]
     if problem:
         return CheckStatus("device-login", "degraded", f"{problem}; the other checks still ran")
     if read:

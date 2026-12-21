@@ -13,7 +13,7 @@ from helpers import creds
 from loopback import serving
 from mikrotik_fakes import tables
 
-from router_cli._errors import NetworkError, NotLoggedInError, RouterError, SafetyError
+from router_cli._errors import NetworkError, NotLoggedInError, SafetyError
 from router_cli.drivers.base import execute
 from router_cli.drivers.mikrotik import MikroTik
 from router_cli.http import HttpTransport
@@ -160,9 +160,10 @@ def test_credentials_do_not_follow_a_redirect_to_another_origin(
         serving(Redirector, other, monkeypatch) as router,
     ):
         d = MikroTik(HttpTransport(router), creds("admin", "secret"))
-        with pytest.raises(NotLoggedInError):  # the second origin got no header: 401
+        with pytest.raises(NetworkError) as err:  # refused, not followed without the header
             d.login("admin", "secret")
-    assert elsewhere.log and all(entry[2] is None for entry in elsewhere.log)
+    assert "redirected to" in err.value.what
+    assert elsewhere.log == []  # the other origin was never asked, with or without credentials
 
 
 class Impostor(http.server.BaseHTTPRequestHandler):
@@ -187,9 +188,9 @@ def test_a_login_redirected_to_another_origin_is_not_verified(
         serving(Redirector, other, monkeypatch) as router,
     ):
         d = MikroTik(HttpTransport(router), creds("admin", "secret"))
-        with pytest.raises(RouterError) as err:
+        with pytest.raises(NetworkError) as err:  # the impostor's JSON never reaches `login`
             d.login("admin", "secret")
-        assert "not the router that was asked" in err.value.what and not d.session_active()
+        assert "redirected to" in err.value.what and not d.session_active()
 
 
 def test_a_real_login_is_verified_over_real_http(monkeypatch: pytest.MonkeyPatch) -> None:

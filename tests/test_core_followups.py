@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
+from typing import Any
 
 import pytest
 from fakelan import FakeLan, MiNode
@@ -381,3 +382,51 @@ def test_a_session_renewal_at_the_same_box_goes_on(fakelan: FakeLan) -> None:
     credentials.store(MAC, "openwrt", "root", "secret")
     assert cli.main(["status"]) in (0, 10)  # whatever the status page says, the renewal was asked
     assert len([c for c in fake.calls if c[:2] == ("session", "login")]) >= 2
+
+
+def _opened_openwrt(fakelan: FakeLan) -> tuple[Any, UbusFake]:
+    from router_cli.commands import _common as C
+
+    fake = UbusFake({})
+    fake.base_url = f"http://{IP}"
+    fakelan.add(IP, MAC, fake)
+    fakelan.gateway_ip = IP
+    credentials.store(MAC, "openwrt", "root", "secret")
+    parser = C.parser("status", "")
+    C.add_router_args(parser)
+    driver = C.open_driver(parser.parse_args([]))
+    assert driver.credentials is not None
+    return driver, fake
+
+
+def test_every_later_handout_of_the_stored_password_re_checks_the_box(
+    fakelan: FakeLan, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver may fetch the password for a renewal that is not a login request (a credential
+    cookie on a read): a same-model box that took the address meanwhile must not get it."""
+    from router_cli._errors import MissingTargetError
+    from router_cli.commands import _common as C
+
+    monkeypatch.setattr(C, "CONFIRMED_FOR_S", 0.0)  # every handout looks again
+    intruder = "02:00:00:00:0f:98"
+    driver, fake = _opened_openwrt(fakelan)
+    assert driver.credentials() == ("root", "secret")  # the first: the router was just found
+    assert driver.credentials() == ("root", "secret")  # the same box still answers
+    fakelan.take_over(IP, intruder, fake)
+    with pytest.raises(MissingTargetError) as err:
+        driver.credentials()
+    assert intruder in err.value.what
+    C.end_sessions()
+
+
+def test_handouts_in_quick_succession_share_one_look_at_the_lan(fakelan: FakeLan) -> None:
+    """A FRITZ!Box signs every request, so its driver asks for the credentials on every action:
+    that must not probe the LAN every time."""
+    from router_cli.commands import _common as C
+
+    driver, _ = _opened_openwrt(fakelan)
+    before = fakelan.count("mac_at")
+    for _ in range(20):
+        assert driver.credentials() == ("root", "secret")
+    assert fakelan.count("mac_at") - before <= 1
+    C.end_sessions()

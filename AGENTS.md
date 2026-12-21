@@ -23,7 +23,7 @@ fully typed (mypy strict), zero third-party runtime dependencies.
 | `commands/_area.py`, `_lists.py` | the generic `show / keys / set k=v` and `show / add / rm / clear` commands |
 | `device_selector.py` | device arguments: MAC (any format) / current IP / name or unique prefix, resolved in the local DB |
 | `completion.py` | shell completion engine (introspects each command's argparse parser) + bash/zsh/fish scripts |
-| `http.py` | `HttpRequest` (read/login/logout/write kinds, optional extra `headers`), `HttpTransport` (urllib, write gate, path guard, same-host http->https upgrade, unverified TLS for LAN addresses only, opt-in session `cookies` jar), `DryRunTransport`, request rendering + redaction |
+| `http.py` | `HttpRequest` (read/login/logout/write kinds, optional extra `headers`; per-request flags `replay_on_upgrade` — a POST or header-carrying request an http->https upgrade may re-send —, `same_origin_only` — refuse a redirect to another origin —, `keep_error_body` — the error answer's body on `HttpStatusError.body`), `HttpTransport` (urllib, write gate, path guard, same-host http->https upgrade (plain GETs only unless flagged), unverified TLS for LAN addresses only, opt-in session `cookies` jar bound to one origin, stateless cross-origin redirects), `redact_url` (query and session segments cut from every error text), `DryRunTransport`, request rendering + redaction |
 | `htmlform.py` | browser-accurate HTML form model (successful controls), tables, embedded `var x = '{json}'` blobs |
 | `drivers/base.py` | `Capability`, `BaseDriver` (unsupported defaults), `WritePlan`/`Deferred`, `execute` |
 | `drivers/ubee_evw32c.py` | the Ubee driver: session handling, parsers, write plans |
@@ -91,6 +91,16 @@ fully typed (mypy strict), zero third-party runtime dependencies.
   runs a configured driver against a host a different driver's probe recognised; a command
   that fails with one (`_common.explain_failure`, from the dispatcher) says the same, with
   the same fix, instead of the old device's bare HTTP 403.
+- **A request that carries a credential is re-sent over an http->https upgrade only when its
+  driver says so.** The transport replays a plain GET; a POST, a body or a driver header needs
+  `replay_on_upgrade` (OpenWrt's `/ubus` calls and Xiaomi's login POST set it: the first
+  request of those drivers is a POST), and `same_origin_only` refuses a redirect to another
+  origin outright (MikroTik: every request, because a foreign host's answer must not verify the
+  login; Keenetic: the `/auth` challenge). Every other driver (Huawei, ASUS, TP-Link,
+  FRITZ!Box, Ubee) starts with a GET on the shared transport that the detection probe or the
+  login page read has already upgraded: a router that redirects only its POST is not followed,
+  and the error names `--host https://<ip>`. `router login` keeps the https base detection
+  ended on and stores it (scheme and port) with the login.
 - **`router login` never asks for a password it will not send.** `BaseDriver.preflight` (GET
   only) runs before the prompt and refuses what `login` would refuse; a `--driver` /
   `ROUTER_CLI_DRIVER` the host does not answer to is a usage error; the entry is written only

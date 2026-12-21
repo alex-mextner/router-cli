@@ -42,13 +42,15 @@ to a host this driver recognised or was named for.
 
 **HTTPS-only routers:** `router login --host https://...` records the scheme and port the login
 succeeded on, under the router's MAC: later commands (bare `router status`, `diagnose`, after an
-address change too) use that endpoint and refuse to fall back to plain HTTP. A redirect to another
-origin, or from HTTPS back to HTTP, is followed without the Authorization header, and a redirect
-chain that leaves the router's host and then switches to HTTPS is refused rather than replayed.
-`router login` checks that the identity answer came from the host it asked: it repeats the
-request **without** credentials and accepts the login only if that is refused with `401`. The
-transport drops the `Authorization` header when a redirect leaves the origin, so an answer that
-does not depend on the header is another host's, and is refused.
+address change too) use that endpoint and refuse to fall back to plain HTTP. Every request is
+`same_origin_only`: a redirect to another origin is a network error ("redirected to <host>"),
+never followed. A request carries the `Authorization` header, so an http->https redirect of the
+router itself is not replayed either: for a router that redirects HTTP to HTTPS use
+`--host https://<ip>` (the detection probe sends no credentials and does follow the upgrade, so
+`router login` with a raw address stores the https endpoint). `router login` also checks that
+the identity answer came from the host it asked: it repeats the request **without** credentials
+and accepts the login only if that is refused with `401`, so a host that answers regardless of
+the header is refused.
 A login that is already stored over plain HTTP is not re-recorded by a plain `router login`: switch
 it to HTTPS with `router login --refresh --host https://...`. `router diagnose` identifies the box
 by its WebFig landing page, so it needs `index-secure=yes` (the default) to be reachable.
