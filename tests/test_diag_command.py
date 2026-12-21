@@ -318,8 +318,13 @@ class FakeOnt:
 
     detected: tuple[str, str] | None = ("fake_ont", "HG-TEST")  # what GET-only detection names
 
+    pinned: ClassVar[list[str]] = []  # the login flows the stored entry pinned
+
     def __init__(self, transport: object, creds: object) -> None:
         self.creds = creds
+
+    def pin_flow(self, flow: str) -> None:
+        FakeOnt.pinned.append(flow)
 
     def status(self) -> Status:
         FakeOnt.events.append("status")
@@ -348,7 +353,7 @@ class FakeOnt:
 def store_credentials(
     monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan, *, password: str | None = "s3cret"
 ) -> None:
-    entry = credentials.Entry("02:00:00:00:00:01", driver="fake_ont", username="root")
+    entry = credentials.Entry("02:00:00:00:00:01", driver="fake_ont", username="root", flow="v2")
     fakelan.add(GATEWAY, entry.mac, SimpleNamespace(base_url=f"http://{GATEWAY}"))  # type: ignore[arg-type]
 
     def detect(transport: object) -> tuple[str, str] | None:
@@ -360,6 +365,7 @@ def store_credentials(
     monkeypatch.setattr(credentials, "password_for", lambda mac, driver, user: password)
     monkeypatch.setattr(diagnose.drivers, "get", lambda name: FakeOnt)
     FakeOnt.events = []
+    FakeOnt.pinned = []
     FakeOnt.refuse = False
     FakeOnt.detected = ("fake_ont", "HG-TEST")
 
@@ -384,6 +390,7 @@ def test_a_stored_credential_adds_the_gateways_own_readout(
         "wifi-5g",
         "end",
     ]  # one detection GET, one login, logged out
+    assert FakeOnt.pinned == ["v2"]  # the stored login flow reaches the driver that is opened
 
 
 def test_a_login_whose_status_carries_no_uptime_still_counts_as_an_authenticated_read(

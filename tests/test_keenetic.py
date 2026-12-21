@@ -464,13 +464,14 @@ def test_an_unreadable_binding_table_is_an_error_not_an_empty_one() -> None:
     with pytest.raises(HttpStatusError):
         d.plan_unreserve(PC)  # not "has no static lease"
     fake.fail["/rci/ip/dhcp/host"] = 404  # not "no bindings": a poll would clear reservations
-    for call in (d.leases, d.reservations):
-        with pytest.raises(RouterError, match="static binding table") as exc:
-            call()
-        assert not isinstance(exc.value, HttpStatusError)
+    with pytest.raises(RouterError, match="static binding table") as exc:
+        d.reservations()
+    assert not isinstance(exc.value, HttpStatusError)
     with pytest.raises(RouterError, match="static binding table"):
         d.plan_unreserve(PC)
-    assert d.plan_reserve(PHONE, "192.168.0.61", None).steps  # only the conflict check is lenient
+    # only the conflict check of a reservation and the display-only lease listing are lenient
+    assert d.plan_reserve(PHONE, "192.168.0.61", None).steps
+    assert d.leases()
 
 
 def test_reservations_carry_the_registered_name() -> None:
@@ -772,8 +773,8 @@ def test_the_binding_table_in_an_unknown_shape_is_an_error() -> None:
     ):
         fake.overrides["/rci/ip/dhcp/host"] = body
         for call in (d.reservations, d.leases, lambda: d.plan_reserve(PHONE, "192.168.0.61", None)):
-            if body == "{}" and call not in (d.reservations, d.leases):
-                continue  # the conflict check of a reservation reads `{}` as an empty table
+            if body == "{}" and call is not d.reservations:
+                continue  # the lease listing and the conflict check read `{}` as an empty table
             with pytest.raises(RouterError, match="not in a recognised shape"):
                 call()
     for body in ("[]", '{"host": []}'):  # an explicit empty table is the only "none"
@@ -1208,6 +1209,22 @@ def test_the_dynamic_lease_list_may_be_an_empty_object_the_binding_table_may_not
     assert {lease.kind for lease in d.leases()} == {"reservation"}  # only the static bindings
     fake.overrides["/rci/ip/dhcp/host"] = "{}"
     with pytest.raises(RouterError, match="not in a recognised shape"):
+        d.reservations()  # a plan or an inventory poll must not believe an unconfirmed "none"
+
+
+@pytest.mark.parametrize("empty", [404, "{}"])
+def test_the_lease_listing_still_works_when_the_binding_table_is_unconfirmed_empty(
+    empty: int | str,
+) -> None:
+    """``leases()`` only displays: a router that answers 404 / `{}` for an empty table is
+    listed with its dynamic leases (none of them reserved) instead of failing the command."""
+    d, fake = driver()
+    fake.static, fake.empty_answer = [], empty
+    assert {lease.mac for lease in d.leases()} >= {PHONE}  # the dynamic leases are still listed
+    with pytest.raises(RouterError):
+        d.reservations()
+    fake.static, fake.empty_answer = [], 500  # any other failure is still an error
+    with pytest.raises(RouterError):
         d.leases()
 
 

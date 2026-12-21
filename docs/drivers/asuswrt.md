@@ -54,10 +54,14 @@ the flow comes from the login page. router-cli therefore:
   spelling (`1`, `true`; a value that is not a flag, an explicit `null` included, is an unreadable state,
   also refused; an absent field means no warning). Log in
   once in a browser to reset the counter;
-* reads the flow from the page on every login and refuses the legacy base64 flow when this
-  driver instance already saw the nonce-based one (`router login`: its preflight, then the login;
-  a replacement login). It does not carry what the detection probe or an earlier command saw: the
-  flow is not stored with the login, so a first contact with a legacy page is trusted;
+* reads the flow from the page on every login and stores the flow a login succeeded with
+  (`flow` in the credentials entry, like the scheme and port). It refuses the legacy base64 flow
+  when the nonce-based one was seen by this driver instance or is the stored flow: a later command,
+  a fresh driver and `router login --check` all refuse it. The refusal is a `LoginRefusedError`
+  (exit 8): `--check` raises it instead of opening a fresh driver and asking for another password,
+  and `router login --list --check` shows `refused (...)`, not `stored-but-failing`. A login
+  stored before the field existed has no flow, so its first contact with a legacy page is
+  trusted; `router login --refresh` accepts a router whose firmware really changed;
 * does not send a password the router rejected a second time in the same run (a later read
   fails with "not logging in again");
 * replaces a session the router ended with ONE new login per run, not one per read (also when

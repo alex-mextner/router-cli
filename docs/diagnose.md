@@ -76,7 +76,9 @@ check shows `skipped`).
 | the gateway (any driver: `status()`; Huawei `huawei_hg8xxx`: also optics, WAN list, `dhcp`, `wifi-2g`, `wifi-5g` areas) | uptime, WAN connection status, GPON optical link and light level, LAN DHCP server on/off, Wi-Fi radios on/off | `device.reboot-matches-link-drop`, `device.recent-reboot`, `wan.down`, `optics.*`, `dhcp.gateway-also-serves`, `device.readout` |
 | each Xiaomi node (via `mesh_health(login=True)`, a password stored for exactly that node) | mode (router / access point), uptime | `mesh.*` findings, `device.readout`, a node's reboot against the link drops |
 
-Safeguards: one login per device, read-only pages, logged out again; the stored driver's
+Safeguards: one login per device (a driver whose session the router ended mid-run may send one
+replacement login, ASUSWRT only after its first login verified), read-only pages, logged out again;
+any read that succeeds after the login counts as a device read, whether or not it reports an uptime; the stored driver's
 GET-only detection (`router detect`) must name the stored driver for the device first — a credential stored for another box is
 **never tried** (the login of the router with the MAC answering at that address is the only one
 looked up; an old IP-keyed entry for the Ubee the ISP swapped for a Huawei is `stale` and never

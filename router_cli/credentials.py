@@ -51,6 +51,7 @@ import contextlib
 import ctypes
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -105,6 +106,8 @@ class Entry:
     reported: bool = False
     scheme: str = ""  # "http" / "https": what the login succeeded on ("" = never recorded: http)
     port: int = 0  # 0 = the scheme's default
+    flow: str = ""  # the login flow it succeeded with ("" = never recorded or one flow)
+    access_point: bool = False  # the device itself said it is no router (a repeater, a node)
 
     def base_for(self, ip: str) -> str:
         """The URL of this router at ``ip``: the scheme and port its login succeeded on. The
@@ -263,6 +266,15 @@ def save_file(data: dict[str, Any]) -> Path:
     return p
 
 
+_FLOW = re.compile(r"[a-z0-9_]{1,16}")
+
+
+def _flow_of(raw: Any) -> str:
+    """A stored login flow: a short lowercase word; anything else is ignored (an unknown or
+    hand-edited value must not stop the file from loading or reach a driver)."""
+    return raw if isinstance(raw, str) and _FLOW.fullmatch(raw) else ""
+
+
 def _entry_of(mac: str, raw: Any, state: str = "ok", host: str = "") -> Entry | None:
     if not isinstance(raw, dict):
         return None
@@ -284,6 +296,8 @@ def _entry_of(mac: str, raw: Any, state: str = "ok", host: str = "") -> Entry | 
         reported=bool(raw.get("reported")),
         scheme=str(raw.get("scheme") or "") if raw.get("scheme") in ("http", "https") else "",
         port=int(raw["port"]) if isinstance(raw.get("port"), int) else 0,
+        flow=_flow_of(raw.get("flow")),
+        access_point=raw.get("access_point") is True,
     )
 
 
@@ -339,14 +353,17 @@ def default_id() -> str:
     # the only stored router, unless it is an access point / mesh node: that is never "the
     # router" the other commands should talk to (the gateway's MAC decides then)
     only = stored[0] if len(stored) == 1 else None
-    return only.mac if only and not _is_access_point(only.driver) else ""
+    return only.mac if only and not _is_access_point(only) else ""
 
 
-def _is_access_point(driver: str) -> bool:
+def _is_access_point(found: Entry) -> bool:
+    """A family that is always an access point, or a device that said it is one at login."""
     from .drivers import get  # lazy: the drivers package imports the HTTP layer
 
+    if found.access_point:
+        return True
     try:
-        return bool(get(driver).access_point)
+        return bool(get(found.driver).access_point)
     except RouterCliError:
         return False
 
@@ -395,6 +412,8 @@ def store(
     make_default: bool = True,
     scheme: str = "",
     port: int = 0,
+    flow: str = "",
+    access_point: bool | None = None,
 ) -> tuple[str, Path]:
     """Save a router's login under its MAC; return (where the password went, the file path).
 
@@ -402,13 +421,26 @@ def store(
     box and is merged into this entry (its name is kept unless ``name`` is given). A MAC that
     another stored router owns is dropped from ``macs``. The default changes only when
     ``make_default`` says so (:func:`default_id` finds one otherwise). ``scheme`` / ``port`` are
-    the endpoint the login succeeded on; left out, a re-login keeps the one already stored."""
+    the endpoint the login succeeded on; left out, a re-login keeps the one already stored.
+    ``flow`` is the login flow it succeeded with (ASUS: ``legacy`` / ``v2``); left out, a re-login
+    for the same driver keeps the one already stored. ``access_point`` is what the device itself
+    said about its role (a repeater is never the default router); ``None`` keeps the stored one."""
     if prefer not in ("file", "keyring"):
         raise UsageError(what=f"unknown store {prefer!r}", why="", how="use file or keyring")
     primary = normalize_mac(mac)
     with locked():
         return _store(
-            primary, driver, user, password, name, macs, prefer, make_default, (scheme, port)
+            primary,
+            driver,
+            user,
+            password,
+            name,
+            macs,
+            prefer,
+            make_default,
+            (scheme, port),
+            flow,
+            access_point,
         )
 
 
@@ -446,6 +478,20 @@ def _endpoint_fields(endpoint: tuple[str, int], prior: Entry | None) -> dict[str
     return {"scheme": scheme, **({"port": port} if port else {})}
 
 
+def _device_fields(
+    driver: str, flow: str, access_point: bool | None, prior: Entry | None
+) -> dict[str, Any]:
+    """The ``flow`` / ``access_point`` of a record: what the login just learned, else what the
+    same driver's earlier record said (another family at the same MAC is another device)."""
+    same = prior if prior and prior.driver == driver else None
+    out: dict[str, Any] = {}
+    if kept := _flow_of(flow) or (same.flow if same else ""):
+        out["flow"] = kept
+    if access_point or (access_point is None and same and same.access_point):
+        out["access_point"] = True
+    return out
+
+
 def _put_secret(driver: str, primary: str, user: str, password: str) -> str:
     """Put the password where the user chose (the record for the file, else the OS keyring);
     return where it went."""
@@ -477,6 +523,8 @@ def _store(
     prefer: str,
     make_default: bool,
     endpoint: tuple[str, int],
+    flow: str,
+    access_point: bool | None,
 ) -> tuple[str, Path]:
     data = load_file()
     # A MAC another stored router already owns is not ours to claim on a device's say-so (a
@@ -493,6 +541,7 @@ def _store(
         "username": user,
     }
     record.update(_endpoint_fields(endpoint, prior))
+    record.update(_device_fields(driver, flow, access_point, prior))
     where = "file"
     if prefer == "keyring":
         where = _put_secret(driver, primary, user, password)

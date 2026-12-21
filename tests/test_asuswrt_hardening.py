@@ -4,12 +4,15 @@ LAN) and the unknown-vs-disabled enable flag. Same synthetic router as ``test_as
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 from asus_fakes import SESSION_VALUE, AsusFake
+from fakelan import FakeLan
 from helpers import creds
 
+from router_cli import cli, credentials
 from router_cli._errors import NetworkError, NotLoggedInError, RouterError
 from router_cli.drivers.asuswrt import AsusWRT
 from router_cli.drivers.base import execute
@@ -185,6 +188,26 @@ def test_leases_do_not_call_reservations_disabled_when_the_flag_is_unreadable(fl
         driver.leases()
     assert "dhcp_static_x" in err.value.why
     assert len(driver.reservations()) == 2  # the list itself is still readable
+
+
+@pytest.mark.parametrize("flag", ["", "2", "on"])
+def test_leases_reserved_lists_the_reservations_when_the_enable_flag_is_unreadable(
+    flag: str, monkeypatch: pytest.MonkeyPatch, fakelan: FakeLan, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``router leases --reserved`` asks only for the reservations: the flag that makes
+    ``leases()`` refuse must not stop it (``router leases`` itself still fails)."""
+    fake = AsusFake()
+    fake.base_url = "http://192.168.0.1"
+    fake.nvram["dhcp_static_x"] = flag
+    fakelan.add("192.168.0.1", "02:00:00:00:0c:01", fake)
+    fakelan.gateway_ip = "192.168.0.1"
+    credentials.store("02:00:00:00:0c:01", "asuswrt", "admin", "secret")
+    assert cli.main(["leases", "--reserved", "--json"]) == 0
+    captured = capsys.readouterr()
+    rows = json.loads(captured.out)
+    assert len(rows) == 2 and {row["kind"] for row in rows} == {"reservation"}
+    assert "lease table could not be read" in captured.err
+    assert cli.main(["leases", "--json"]) == 10  # the full list needs the flag it cannot read
 
 
 # ── a form that would not submit the list is not rewritten ───────────────────────────────────

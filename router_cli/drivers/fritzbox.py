@@ -337,7 +337,7 @@ def _challenge_of(header: ET.Element) -> Challenge | None:
 def _fault_of(fault: ET.Element) -> tuple[int, str]:
     got = {local(e.tag): (e.text or "").strip() for e in fault.iter() if len(e) == 0}
     code = got.get("errorCode", "")
-    return (int(code) if code.isdigit() else 0, got.get("errorDescription", ""))
+    return (int(code) if code.isascii() and code.isdigit() else 0, got.get("errorDescription", ""))
 
 
 def parse_reply(text: str) -> Reply:
@@ -726,6 +726,9 @@ class FritzBox(BaseDriver):
                 model = box.name if box else ""
             self._kind_cache = unit_kind(model)
         return self._kind_cache
+
+    def is_access_point(self) -> bool:
+        return self._kind() != "router"
 
     def _require_router(self, what: str) -> None:
         if self._kind() != "router":

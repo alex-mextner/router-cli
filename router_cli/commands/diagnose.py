@@ -361,6 +361,7 @@ def _read_stored(facts: Facts, host: str) -> devices.DeviceReport | None:
     C.require_detected(cls.name, host, transport)
     pair = (user, secret)
     driver = cls(transport, lambda: pair)
+    driver.pin_flow(saved.flow)
     try:
         return _gateway_report(facts, driver)
     finally:

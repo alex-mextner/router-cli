@@ -318,7 +318,10 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
         # chosen by detection just now has been asked already
         require_detected(name, credentials.host_key(target.base), transport, configured[1])
 
-    return track(cls(transport, creds), args, configured)
+    driver = cls(transport, creds)
+    if target.entry:
+        driver.pin_flow(target.entry.flow)  # the stored password never goes through a weaker flow
+    return track(driver, args, configured)
 
 
 # ── every stored router ──────────────────────────────────────────────────────
@@ -558,17 +561,19 @@ class _StillTheRouter:
     stored password is handed out and the first login. A session that ends mid-command is
     renewed later, at an address resolved a while ago, and a same-model box that took the address
     meanwhile would pass the driver's own look at the page: so every later handout
-    (``creds()``) and every later login request asks again. One look is good for
-    ``CONFIRMED_FOR_S`` seconds, so a handout and the login request it is for share one probe, and
-    a driver that asks for its credentials on every action (FRITZ!Box signs each request) does not
-    probe the LAN on every one."""
+    (``creds()``) and every later login request asks again. A handout's look is good for
+    ``CONFIRMED_FOR_S`` seconds for other handouts, so a driver that asks for its credentials on
+    every action (FRITZ!Box signs each request) does not probe the LAN on every one; a login
+    request always looks for itself."""
 
     def __init__(self, ip: str, macs: Sequence[str]) -> None:
         self.ip, self.macs = ip, macs
         self._confirmed_at = float("-inf")
 
-    def confirm(self) -> None:
-        if time.monotonic() - self._confirmed_at < CONFIRMED_FOR_S:
+    def confirm(self, *, fresh: bool = False) -> None:
+        """``fresh``: look now, whatever the last look said (a login request: its login may take
+        several requests and the box can change between a cached look and the password)."""
+        if not fresh and time.monotonic() - self._confirmed_at < CONFIRMED_FOR_S:
             return
         here = _world.WORLD.mac_at(self.ip)
         if here is None or here not in self.macs:
@@ -595,7 +600,7 @@ def _verify_relogins(transport: Any, still: _StillTheRouter) -> None:
         if request.kind == "login":
             logins += 1
             if logins > 1:
-                still.confirm()
+                still.confirm(fresh=True)
         return str(send(request, *args, **kwargs))
 
     setattr(transport, "send", checked)  # noqa: B010 - the instance's own method, wrapped
@@ -683,6 +688,28 @@ def print_plan(plan: WritePlan, base_url: str, show_secrets: bool) -> None:
         print(f"\nthen: {deferred.description}")
 
 
+@dataclass(frozen=True)
+class Unlisted:
+    """What a display read made after a verified write came back with: it failed. The write is
+    done and verified; only the listing of the result is missing."""
+
+    error: RouterCliError
+
+
+def listed(read: Callable[[], Any]) -> Callable[[], Any]:
+    """``read`` for ``run_plan(after=...)`` when it only DISPLAYS the result of a write that
+    ``execute`` already verified: its failure is reported beside the verified outcome
+    (:class:`Unlisted`), not as the command's failure."""
+
+    def show() -> Any:
+        try:
+            return read()
+        except RouterCliError as exc:
+            return Unlisted(exc)
+
+    return show
+
+
 def run_plan(
     driver: BaseDriver,
     plan: WritePlan,
@@ -725,17 +752,35 @@ def run_plan(
     finally:
         if isinstance(transport, HttpTransport):
             transport.allow_writes = False
-    result = after() if after else None
+    _report_done(plan, base, show, as_json, after() if after else None)
+    return 0
+
+
+def _report_done(plan: WritePlan, base: str, show: bool, as_json: bool, result: Any) -> None:
+    """What a sent and verified plan prints. A listing that failed afterwards (:class:`Unlisted`)
+    is reported beside the verified change: it is not the command's failure and says nothing
+    about "nothing was changed"."""
+    unlisted = result if isinstance(result, Unlisted) else None
+    if unlisted:
+        result = None
     if as_json:
         out = plan_json(plan, base, show, dry_run=False, executed=True)
         if result is not None:
             out["result"] = to_json(result)
+        if unlisted:
+            failure = unlisted.error
+            out["listing_error"] = {"what": failure.what, "why": failure.why, "how": failure.how}
         emit_json(out)
     else:
         print(f"done: {plan.summary}")
         for note in plan.notes:
             print(f"  note: {note}")
-    return 0
+    if unlisted:
+        print(
+            f"router: the change above was applied, but listing the result failed: "
+            f"{unlisted.error.what}" + (f" ({unlisted.error.why})" if unlisted.error.why else ""),
+            file=sys.stderr,
+        )
 
 
 def parse_assignments(items: Sequence[str]) -> dict[str, str]:

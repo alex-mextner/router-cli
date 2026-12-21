@@ -1035,11 +1035,12 @@ class Keenetic(BaseDriver):
         an empty table (a plan or an inventory poll would act on "no bindings"): a 404, ``{}``
         and any other shape included. Only an explicit empty list means none.
 
-        ``unconfirmed_empty_ok`` is for the one reader that cannot do harm by being told "none"
-        when the router says nothing: the address-conflict check of a reservation, whose write
-        is read back strictly afterwards (also for a second owner of the address). A 404 and
-        ``{}`` are then an empty table, so a router that answers them for an empty table can
-        still be given its first reservation."""
+        ``unconfirmed_empty_ok`` is for the readers that cannot do harm by being told "none"
+        when the router says nothing: ``leases()``, which only displays, and the
+        address-conflict check of a reservation, whose write is read back strictly afterwards
+        (also for a second owner of the address). A 404 and ``{}`` are then an empty table, so
+        a router that answers them for an empty table can be listed and still be given its
+        first reservation. ``reservations()`` and the write read-back stay strict."""
         try:
             data = self._get("/rci/ip/dhcp/host")
         except HttpStatusError as exc:
@@ -1087,7 +1088,9 @@ class Keenetic(BaseDriver):
         return names
 
     def leases(self) -> list[Lease]:
-        static = set(self._static())
+        # a display: a router that answers 404 or `{}` for an empty binding table lists its
+        # dynamic leases with no reservation among them, instead of failing the whole listing
+        static = set(self._static(unconfirmed_empty_ok=True))
         out: list[Lease] = []
         seen: set[tuple[str, str]] = set()
         for row in self._bindings():

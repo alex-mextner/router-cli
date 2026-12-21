@@ -94,6 +94,13 @@ class NotLoggedInError(RouterCliError):
     exit_code = EXIT_PERMISSION
 
 
+class LoginRefusedError(NotLoggedInError):
+    """The driver declined to send a login at all (a lock, a CAPTCHA, a login flow weaker than
+    the one stored with the login). The password was not tried and is not known to be wrong:
+    asking for another one, or opening a fresh driver that has not seen the refusal, would only
+    walk around the reason."""
+
+
 class RouterError(RouterCliError):
     exit_code = EXIT_ROUTER
 

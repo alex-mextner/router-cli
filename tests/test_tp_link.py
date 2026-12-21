@@ -35,6 +35,7 @@ from router_cli._errors import (
     MissingTargetError,
     NetworkError,
     NotLoggedInError,
+    RouterCliError,
     RouterError,
     UnsupportedError,
     UsageError,
@@ -1730,3 +1731,70 @@ def test_a_probe_that_cannot_tell_if_the_session_is_gone_is_not_a_forbidden_page
     fake.dead = True  # type: ignore[attr-defined]
     with pytest.raises(NetworkError):
         d.devices()  # not "a firmware without a client list": the poll fails
+
+
+# ── a write that was definitely not done is not followed by a read-back ──────────────────────
+def _remove_with_the_session_refused_at_the_write(fake: LuciFake) -> Any:
+    plan = logged_in(fake).plan_unreserve("02:00:00:00:00:10")
+    fake.expire_after = (
+        fake.served + 1
+    )  # the table read before the write passes, the write is refused
+    return plan
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        {"expire_code": "timeout"},  # a success:false answer that says the session is over
+        {"expire_status": 403},
+        {"expire_status": 401},
+        {"write_mode": "reject"},  # success:false, a definite refusal
+    ],
+    ids=["expiry-code", "http403", "http401", "refused"],
+)
+def test_a_refused_remove_does_not_log_in_again_to_read_the_table_back(
+    refusal: dict[str, Any],
+) -> None:
+    fake = LuciFake()
+    for name, value in refusal.items():
+        setattr(fake, name, value)
+    plan = _remove_with_the_session_refused_at_the_write(fake)
+    if "write_mode" in refusal:
+        fake.expire_after = None
+    with pytest.raises(RouterCliError):
+        execute(plan, fake)
+    assert fake.logins == 1  # no renewal: a second login would sign out a browser admin
+    assert fake.sent[-1].kind == "write"  # and nothing was read after the refused write
+
+
+@pytest.mark.parametrize("failure", ["network", "http500", "html"])
+def test_a_remove_that_may_have_applied_is_still_read_back(failure: str) -> None:
+    class Unsure(LuciFake):
+        def _write(self, form: str, params: dict[str, str], operation: str | None) -> str:
+            super()._write(form, params, operation)  # the router applied it ...
+            if failure == "network":
+                raise NetworkError(what="connection reset", why="", how="")
+            if failure == "http500":
+                raise http_error(500, "/write")
+            return "<html>oops</html>"  # ... and the answer is not understood
+
+    fake = Unsure()
+    plan = logged_in(fake).plan_unreserve("02:00:00:00:00:10")
+    with pytest.raises(RouterCliError):
+        execute(plan, fake)
+    assert fake.sent[-1].kind != "write"  # the table was read back to see what happened
+
+
+def test_a_legacy_login_whose_status_check_times_out_is_unreachable_not_rejected() -> None:
+    class Slow(LegacyFake):
+        def send(self, request: HttpRequest) -> str:
+            if request.path.endswith("/userRpm/StatusRpm.htm"):
+                raise NetworkError(what="timed out", why="", how="")
+            return super().send(request)
+
+    fake = Slow()
+    d = driver(fake)
+    with pytest.raises(NetworkError):  # exit 7: `login --check` must not re-prompt for a password
+        d.login("admin", TEST_LOGIN)
+    assert not d.session_active() and not list(fake.cookies)
+    assert fake.logouts == 1  # the session the router opened is closed on the way out

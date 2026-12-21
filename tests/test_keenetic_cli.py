@@ -9,7 +9,7 @@ import json
 
 import pytest
 from fakelan import FakeLan
-from keenetic_fakes import KeeneticFake
+from keenetic_fakes import KeeneticFake, error
 
 from router_cli import cli, credentials
 from router_cli.commands import doctor
@@ -106,3 +106,60 @@ def test_status_uptime_and_devices_run_from_what_login_stored(
     code, out = run("devices", "--json", "--host", HOST)
     assert code == 0 and "02:00:00:00:20:01" in out
     assert lan.logins == 4  # one per command, none repeated
+
+
+# ── a display read that fails after a verified, saved write ──────────────────
+def _fail_the_table_once_it_is_saved(fake: KeeneticFake) -> None:
+    """The write and its read-back succeed; the listing that follows the save does not."""
+    original = fake.get
+
+    def get(path: str) -> str:
+        saved = sum(1 for r in fake.sent if r.kind == "write") >= 2  # the change, then the save
+        if saved and path == "/rci/ip/dhcp/host":
+            raise error(500)
+        return original(path)
+
+    fake.get = get  # type: ignore[method-assign]
+
+
+def test_a_failed_listing_after_a_saved_reservation_does_not_deny_the_change(
+    lan: KeeneticFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(ARGV) == 0
+    lan.expire()
+    _fail_the_table_once_it_is_saved(lan)
+    capsys.readouterr()
+    code = cli.main(["reserve", "02:00:00:00:20:09", "192.168.0.61", "--host", HOST, "--json"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert {"mac": "02:00:00:00:20:09", "ip": "192.168.0.61"} in lan.static
+    document = json.loads(captured.out)
+    assert document["executed"] is True and "result" not in document
+    assert document["listing_error"]["what"]  # reported beside the verified outcome
+    assert "applied, but listing the result failed" in captured.err
+    assert "nothing was changed" not in captured.err
+
+
+def test_a_failed_listing_after_a_saved_removal_does_not_deny_the_change(
+    lan: KeeneticFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(ARGV) == 0
+    lan.expire()
+    _fail_the_table_once_it_is_saved(lan)
+    capsys.readouterr()
+    code = cli.main(["unreserve", "02:00:00:00:20:01", "--host", HOST, "--yes"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert all(row["mac"] != "02:00:00:00:20:01" for row in lan.static)
+    assert "done:" in captured.out
+    assert "applied, but listing the result failed" in captured.err
+
+
+def test_a_failed_write_is_still_a_failure(
+    lan: KeeneticFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(ARGV) == 0
+    lan.expire()
+    lan.write_answer = "not json"
+    code = cli.main(["reserve", "02:00:00:00:20:09", "192.168.0.61", "--host", HOST])
+    assert code != 0 and "applied, but listing" not in capsys.readouterr().err

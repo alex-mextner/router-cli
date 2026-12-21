@@ -37,6 +37,13 @@ Every later command (and `diagnose`) uses it. **A stored https router is never a
 http**: if it does not answer, the command refuses and says so (a Basic / base64 password would
 travel in the clear); an explicit `--host http://...` is the user's own choice.
 
+Two more optional fields are written by `router login`, and ignored when absent, unknown or
+malformed: `flow` (the login flow the family offered when the password was accepted; only ASUSWRT
+has more than one, `legacy` or `v2`) and `access_point` (`true` when the device itself said it is
+a repeater, access point or mesh node: a FRITZ!Repeater runs the FRITZ!Box driver). A stored
+password is never sent through a login flow weaker than the stored `flow`, by any command or by
+`router login --check`; `router login --refresh` is the explicit way to accept a changed router.
+
 0600 in a 0700 directory; the keyring option (`--store keyring`) keeps only the password out
 of the file (its item is `<driver>:<mac>:<user>`). `default` is a MAC or a name; unset, it is
 the only stored router, else the gateway's.
@@ -144,7 +151,8 @@ asks for anything, and no login is stored. A MAC a device merely reports about i
 takes over another stored router's entry.
 
 The default router is never chosen because it is the only one stored if it is an access point
-or mesh node; it is the one `--no-default` / the gateway rules say, else the gateway's MAC
+or mesh node (the family says so, or the device did at login: a FRITZ!Repeater, which logs in
+with the FRITZ!Box driver, never replaces the gateway as the default); it is the one `--no-default` / the gateway rules say, else the gateway's MAC
 decides.
 
 `router forget <selector>` removes a stored (or stale / pending) login; it sends nothing.

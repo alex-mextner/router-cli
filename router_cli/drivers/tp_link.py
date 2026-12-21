@@ -974,6 +974,9 @@ class TpLink(BaseDriver):
         self._legacy = _Legacy(token=match.group(1))
         try:  # a login is only one when the session reads a data page: verify before keeping it
             self._legacy_page(LEGACY_STATUS)
+        except NetworkError:
+            self._logout()  # a router that does not answer is not a login that was refused
+            raise
         except RouterCliError as exc:
             self._logout()  # the router did open a session: do not leave it behind
             raise self._rejected(what="the session page is not served", why=exc.why) from exc
@@ -1404,6 +1407,11 @@ class TpLink(BaseDriver):
             if isinstance(transport, DryRunTransport):
                 return []  # a dry run sent nothing and has no answer to check
             answered = answer.get("error") or self._answer_problem(answer.get("body", ""))
+            if answered is not None and not (before and _may_have_applied(answered)):
+                # A definite refusal, an expired session or a 401/403 is the whole story: reading
+                # the table back could renew the session (a second login that signs out a
+                # browser admin) to look for a change that was not made.
+                raise answered
             try:
                 table = self._fresh_reservation_rows()
             except RouterCliError:
@@ -1572,6 +1580,19 @@ def _lost_rows(
     """The reservations of ``before`` whose MAC (other than ``mac``) is gone from ``table``."""
     present = {m for m, _ in _pairs(table)}
     return [(m, i) for m, i in before if m != mac and m not in present]
+
+
+def _may_have_applied(problem: RouterCliError) -> bool:
+    """Whether a remove that went wrong may still have changed the table, so that reading it
+    back says more than the error does: an answer that is empty or not understood, a network
+    failure, an HTTP 5xx. A refusal (``success: false``), an expired session and an HTTP 4xx
+    say the router did not do it."""
+    if isinstance(problem, NetworkError):
+        return True
+    if isinstance(problem, _Refused | _SessionGone) or not isinstance(problem, RouterError):
+        return False
+    status = _http_status(problem)
+    return status is None or status >= 500
 
 
 def _enabled(rule: dict[str, Any]) -> bool:

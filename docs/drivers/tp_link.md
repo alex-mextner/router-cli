@@ -71,6 +71,10 @@ session token. After the write the driver checks the router's `success`, reads t
 table back and fails if the change is not in it (some firmware answers success to an insert into
 a full table and stores nothing), so `reserve` never reports a write the router dropped. The
 shape comes from third-party descriptions, not from a capture: every plan is `verified=False`.
+A write that the router **definitely did not do** (an answer with `success: false`, an expiry error
+code, HTTP 401/403) raises at once and does **not** read the table back: the read-back could renew
+the session with a second login and sign out a browser admin. Only a `remove` whose outcome is
+unknown (empty or unreadable answer, a network failure, HTTP 5xx) is read back.
 The table is read again just before the write is built (a `remove` names the row's index *now*),
 and a `remove` is refused if the row at that MAC is no longer at the address the plan showed.
 **The firmware gives no atomicity:** the remove is addressed by row position and has no "only if
@@ -115,7 +119,7 @@ it names one (`Archer AX50`, `TL-WR841N`), else `TP-Link router`.
   the one the command goes on to use.
   The AES key and IV are 16 fresh digits per login. Pure-Python AES and RSA live in
   `tp_link_crypto.py` (stdlib only; AES is checked against the NIST SP 800-38A vector).
-- Legacy: one `GET /userRpm/LoginRpm.htm?Save=Save` with the cookie; the answer names the
+- Legacy: one `GET /userRpm/LoginRpm.htm?Save=Save` with the cookie (a timeout of the status check that follows is exit 7, not a rejected password); the answer names the
   `/<16 letters>/userRpm/Index.htm` page, whose letters prefix every later path.
 - **One attempt.** A login is sent once and never retried; the router locks its login after
   repeated bad passwords, and the answer's `failureCount` / `attemptsAllowed` / `remainTime` are

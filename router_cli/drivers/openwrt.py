@@ -23,6 +23,7 @@ PROTOCOL
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from typing import Any, ClassVar
@@ -262,6 +263,16 @@ class OpenWrt(BaseDriver):
         return HttpRequest(
             "POST", "/ubus", kind="write", json_body=body, secret_fields=secrets, note=note
         )
+
+    def preflight(self) -> str | None:
+        """One GET of ``/`` before any password: a router that redirects http to https upgrades
+        the transport here, so the login POST (which ``replay_on_upgrade`` would otherwise
+        re-send over https after it crossed the LAN in the clear) goes out encrypted. LuCI answers
+        a request without a session with HTTP 403: that answer is not an error here, only
+        an unreachable host is."""
+        with contextlib.suppress(HttpStatusError):
+            self.transport.get("/")
+        return None
 
     # ── detection ────────────────────────────────────────────────────────────
     @classmethod

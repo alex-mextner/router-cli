@@ -272,3 +272,41 @@ def test_a_fritzbox_login_challenge_sent_with_http_500_is_answered() -> None:
     driver = FritzBox(fake, creds("tester", "secret"))
     assert driver.uptime_s() is not None
     assert fake.client_auths  # the driver answered the challenge it read from the 500's body
+
+
+def test_an_openwrt_preflight_upgrades_the_transport_before_any_password_goes_out(
+    monkeypatch: pytest.MonkeyPatch, cert: tuple[str, str]
+) -> None:
+    where: dict[str, str] = {}
+    plain_seen: list[str] = []
+
+    def plain(method: str, path: str, body: bytes) -> tuple[int, str]:
+        plain_seen.append(method)
+        return 307, where["https"] + path
+
+    def secure(method: str, path: str, body: bytes) -> tuple[int, str]:
+        return 200, "<html>LuCI</html>"
+
+    with tls_router(monkeypatch, cert, plain, secure) as (base, https):
+        where["https"] = https
+        transport = HttpTransport(base)
+        OpenWrt(transport).preflight()
+        assert transport.base_url == https
+    assert plain_seen == ["GET"]  # nothing with a body ever went to the plain address
+
+
+def test_a_soap_fault_code_that_is_not_ascii_digits_is_no_traceback() -> None:
+    from router_cli.drivers.fritzbox import parse_reply
+
+    fault = SOAP_FAULT.replace("<errorCode>401</errorCode>", "<errorCode>\u00b2</errorCode>")
+    assert parse_reply(fault).fault == (0, "Invalid Action")
+
+
+def test_an_openwrt_preflight_accepts_lucis_403_for_a_request_without_a_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def answer(method: str, path: str, body: bytes) -> tuple[int, str, dict[str, str]]:
+        return 403, "", {"X-LuCI-Login-Required": "yes"}
+
+    with serving(Server, answer, monkeypatch) as base:
+        assert OpenWrt(HttpTransport(base)).preflight() is None

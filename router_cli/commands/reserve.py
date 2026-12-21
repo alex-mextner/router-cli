@@ -56,6 +56,6 @@ def run(argv: list[str]) -> int:
         if args.name and not driver.reservation_names:
             with Inventory() as inv:
                 inv.set_alias(mac, name=args.name)
-        return [r for r in driver.reservations() if r.mac == mac]
+        return C.listed(lambda: [r for r in driver.reservations() if r.mac == mac])()
 
     return C.run_plan(driver, plan, args, after=after)

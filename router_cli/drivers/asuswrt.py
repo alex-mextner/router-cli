@@ -40,8 +40,10 @@ SESSION HYGIENE
     driver opened (``GET /Logout.asp``, a ``kind="logout"`` request) and never another's.
     A session the router ended is replaced by ONE new login per run (not per read); a login that
     failed part-way signs out whatever session it may have opened; a login page that goes back
-    to the legacy flow after this driver instance saw the nonce-based one is refused (the
-    flow is not stored with the login, so the probe's view is not carried over).
+    to the legacy flow after the nonce-based one was seen is refused. "Seen" includes the flow
+    stored with the login (``login_flow`` / ``pin_flow``; ``router login`` stores it), so a fresh
+    driver, a later command and ``router login --check`` refuse a downgrade too. Every refusal
+    to send a login (a lock, a CAPTCHA, the downgrade) is a ``LoginRefusedError``.
 
 MODULES
     ``asuswrt_login`` (the login page and answer shapes), ``asuswrt_dhcp`` (the static DHCP list
@@ -73,7 +75,14 @@ from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 from .. import htmlform
-from .._errors import NotLoggedInError, RouterCliError, RouterError, UsageError, internal
+from .._errors import (
+    LoginRefusedError,
+    NotLoggedInError,
+    RouterCliError,
+    RouterError,
+    UsageError,
+    internal,
+)
 from ..http import HttpRequest, HttpTransport, Transport
 from ..models import (
     Device,
@@ -231,6 +240,7 @@ class AsusWRT(BaseDriver):
         self._relogin_used = False
         self._login_sent = False
         self._flows_seen: set[str] = set()
+        self._login_flow = ""
         if isinstance(transport, HttpTransport) and transport.cookies is None:
             transport.cookies = CookieJar()
 
@@ -298,47 +308,47 @@ class AsusWRT(BaseDriver):
     def _check_login_page(self, page: LoginPage) -> None:
         """Refuse a login that cannot work or that the firmware would count against a lock."""
         if not page.state_known:
-            raise NotLoggedInError(
+            raise LoginRefusedError(
                 what="not logging in to the ASUS router: its login state is unreadable",
                 why="the page's login_error_info() is missing or not JSON, so a lock or a "
                 "CAPTCHA could not be ruled out",
                 how="log in once in a browser; report the firmware (`router detect --json`)",
             )
         if page.flow == "legacy" and "v2" in self._flows_seen:
-            raise NotLoggedInError(
+            raise LoginRefusedError(
                 what="not logging in to the ASUS router: its login page went back to the "
                 "weaker flow",
-                why="this run already saw the nonce-based login on this address; the legacy "
-                "login sends the password as reversible base64, and another device may now "
-                "be answering",
+                why="the nonce-based login was seen on this address (by this run, or when the "
+                "login was stored); the legacy login sends the password as reversible base64, "
+                "and another device may now be answering",
                 how="check what answers at this address (`router detect`), then `router login`",
             )
         if page.error_status == LOCKED_OUT:
-            raise NotLoggedInError(
+            raise LoginRefusedError(
                 what="the ASUS router has locked its login for good",
                 why="10 bad logins; ASUSWRT then waits for a factory reset",
                 how="reset the router with its hardware button; router-cli cannot unlock it",
             )
         if page.error_status == TRY_AGAIN:
-            raise NotLoggedInError(
+            raise LoginRefusedError(
                 what="the ASUS router has locked its login for now",
                 why=f"too many bad logins; {page.lock_time_s} s of the lock are left",
                 how="wait for the lock to end, then `router login`; do not retry meanwhile",
             )
         if page.error_status == CAPTCHA:
-            raise NotLoggedInError(
+            raise LoginRefusedError(
                 what="the ASUS router asks for a CAPTCHA",
                 why="its login page reports error 10; router-cli cannot solve a CAPTCHA",
                 how="log in once in a browser and solve it, then `router login`",
             )
         if page.error_status == OTHER_ADMIN:
-            raise NotLoggedInError(
+            raise LoginRefusedError(
                 what="the ASUS router refuses a new login",
                 why="another client is signed in to its admin pages",
                 how="sign out there (or wait for its session to expire), then `router login`",
             )
         if page.error_num >= MAX_ATTEMPTS_BEFORE_CAPTCHA or page.lock_warning:
-            raise NotLoggedInError(
+            raise LoginRefusedError(
                 what="not logging in to the ASUS router: its login counts bad attempts",
                 why=f"{page.error_num} bad logins are on record; the page now asks for a CAPTCHA "
                 "and one more failure moves it toward a lock",
@@ -353,6 +363,13 @@ class AsusWRT(BaseDriver):
             "login after repeated bad attempts, router-cli sends your password once and never "
             "retries"
         )
+
+    def pin_flow(self, flow: str) -> None:
+        if flow in ("legacy", "v2"):
+            self._flows_seen.add(flow)
+
+    def login_flow(self) -> str:
+        return self._login_flow
 
     def login(self, user: str, password: str) -> None:
         self._password_sent = False
@@ -402,6 +419,7 @@ class AsusWRT(BaseDriver):
                 how="check the host and driver (`router detect`)",
             ) from exc
         self._finish_login(text, page)
+        self._login_flow = page.flow
 
     def _sign_out_unconfirmed(self, answer: str) -> bool:
         """Close the session a failed login may have opened: the one its cookie names or, when

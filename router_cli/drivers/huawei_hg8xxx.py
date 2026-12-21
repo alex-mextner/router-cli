@@ -65,7 +65,14 @@ from http.cookiejar import Cookie, CookieJar
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
-from .._errors import NotLoggedInError, RouterCliError, RouterError, UnsupportedError, internal
+from .._errors import (
+    LoginRefusedError,
+    NotLoggedInError,
+    RouterCliError,
+    RouterError,
+    UnsupportedError,
+    internal,
+)
 from ..http import HttpRequest, HttpTransport, Transport
 from ..models import (
     Device,
@@ -496,13 +503,13 @@ class HuaweiHG8xxx(BaseDriver):
                 how="log in with a browser; reads of this gateway are not possible from here",
             )
         if page.locked:
-            raise NotLoggedInError(
+            raise LoginRefusedError(
                 what="the Huawei gateway has locked its login",
                 why=f"too many bad attempts; {page.lock_left_s} s of the lock are left",
                 how="wait for the lock to end, then `router login`; do not retry meanwhile",
             )
         if page.attempts_left <= self.SPARE_ATTEMPTS:
-            raise NotLoggedInError(
+            raise LoginRefusedError(
                 what="not logging in to the Huawei gateway: its login is nearly locked",
                 why=f"{page.bad_attempts} of {page.attempt_limit} bad attempts are on record, and "
                 "one more failure would lock the web UI for everyone",

@@ -170,6 +170,23 @@ class BaseDriver:
         its login), or None."""
         return None
 
+    def is_access_point(self) -> bool:
+        """Whether THIS device is an access point / repeater / mesh node rather than the
+        network's router. The class flag says it for a whole family (Xiaomi); a family whose
+        units differ (FRITZ!Repeater beside FRITZ!Box) overrides this with what the device
+        itself says. Asked after a login only; never makes a request of its own by default."""
+        return type(self).access_point
+
+    def login_flow(self) -> str:
+        """The login flow the last successful login used, for a family whose firmware offers
+        several of different strength (ASUS: ``legacy`` / ``v2``); "" for one flow. ``router
+        login`` stores it with the login."""
+        return ""
+
+    def pin_flow(self, flow: str) -> None:
+        """The flow stored with the login: refuse to send the stored password through a weaker
+        one (a firmware downgrade, or another box answering). A family with one flow ignores it."""
+
     def login(self, user: str, password: str) -> None:
         raise unsupported(self.name, "login")
 

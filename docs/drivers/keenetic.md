@@ -58,6 +58,12 @@ A session lasts 300 seconds idle; the driver logs in again once when a read is r
 
 ## What it reads (GET only)
 
+`router leases` is a display: a router that answers 404 or `{}` for an empty static binding table is
+listed with its dynamic leases. `reservations()`, `router reserve` / `unreserve` and every write's
+read-back stay strict (a table that cannot be read is an error, never "no bindings"). When the
+listing that follows a verified, saved reservation write fails, `router reserve` / `unreserve`
+report the verified change and the failed listing separately and exit 0.
+
 | Command | RCI path | Notes |
 | --- | --- | --- |
 | `router status` (`--json` for radios and mesh members) | `/rci/show/version`, `/rci/show/system`, `/rci/show/interface`, `/rci/show/mws/member` | model, firmware, uptime, WAN address (the interface with `defaultgw`), LAN address (`Bridge0`), radios (channel, band), mesh members |

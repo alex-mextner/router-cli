@@ -20,4 +20,4 @@ def run(argv: list[str]) -> int:
     driver = C.open_driver(args)
     driver.require(Capability.RESERVE, "static leases")
     plan = driver.plan_unreserve(mac)
-    return C.run_plan(driver, plan, args, after=driver.reservations)
+    return C.run_plan(driver, plan, args, after=C.listed(driver.reservations))

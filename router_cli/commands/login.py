@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 from .. import credentials, drivers, routers
 from .._errors import (
     EXIT_OK,
+    LoginRefusedError,
     MissingTargetError,
     NetworkError,
     NotLoggedInError,
@@ -328,6 +329,8 @@ def _state(item: Item, args: argparse.Namespace, check: bool) -> str:
         _verify_stored(args, item, name, stored)
     except NothingToSend as exc:
         return f"incomplete ({exc.what})"
+    except LoginRefusedError as exc:  # nothing was sent: the stored password is not known bad
+        return f"refused ({exc.what})"
     except NotLoggedInError:
         return "stored-but-failing"
     except RouterCliError as exc:
@@ -478,6 +481,7 @@ def _verify_stored(
     if not secret:
         raise NothingToSend(what="a stored login without a password", why="", how="log in again")
     driver = _open(args, item, name)
+    driver.pin_flow(stored.flow)  # the stored password never goes through a weaker flow
     driver.preflight()
     try:
         driver.login(user, secret)
@@ -539,6 +543,10 @@ def _stored_login_is_enough(args: argparse.Namespace, item: Item, name: str) -> 
             f"{item.ip}: the stored login is incomplete ({exc.what}); asking again", file=sys.stderr
         )
         return ""
+    except LoginRefusedError:
+        # the driver would not send a login (a lock, a weaker flow than the stored one): a fresh
+        # driver that has not seen that would walk around it, and another password cannot help
+        raise
     except NotLoggedInError as exc:
         print(
             f"{item.ip}: the stored login is not accepted any more ({exc.what}); asking again",
@@ -670,6 +678,17 @@ def _chosen_name(args: argparse.Namespace, item: Item, info: Any, cls: Any) -> s
     return _free_name(wanted, item.mac or "")
 
 
+def _is_access_point(cls: type[drivers.BaseDriver], driver: Any) -> bool:
+    """Whether the device just logged into is no router (a repeater, a mesh node): its family
+    says so, or the device does. It is never made the default router."""
+    if cls.access_point:
+        return True
+    try:
+        return bool(driver.is_access_point())
+    except RouterCliError:
+        return False
+
+
 def _learn(
     args: argparse.Namespace,
     item: Item,
@@ -687,6 +706,7 @@ def _learn(
         info = driver.info()
     macs = _own_macs(item, info)
     mac = macs[0]
+    access_point = _is_access_point(cls, driver)
     scheme, port = endpoint
     chosen = _chosen_name(args, item, info, cls)
     where, path = credentials.store(
@@ -699,9 +719,11 @@ def _learn(
         prefer=args.store,
         # An access point / mesh node is never the router the other commands should talk to;
         # logging into everything makes the gateway the default, a named router becomes it.
-        make_default=not args.no_default and not cls.access_point and item.make_default,
+        make_default=not args.no_default and not access_point and item.make_default,
         scheme=scheme,
         port=port,
+        flow=driver.login_flow(),
+        access_point=access_point,
     )
     with contextlib.suppress(sqlite3.Error, OSError, RouterCliError):
         routers.learn(

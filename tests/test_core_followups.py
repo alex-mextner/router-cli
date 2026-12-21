@@ -430,3 +430,18 @@ def test_handouts_in_quick_succession_share_one_look_at_the_lan(fakelan: FakeLan
         assert driver.credentials() == ("root", "secret")
     assert fakelan.count("mac_at") - before <= 1
     C.end_sessions()
+
+
+def test_a_login_request_always_looks_at_the_lan_itself(fakelan: FakeLan) -> None:
+    """The cached look is for handouts; a login (which may be several requests) is never
+    sent on the strength of a look made a moment ago."""
+    from router_cli.commands._common import _StillTheRouter
+
+    fakelan.add(IP, MAC, UbusFake({}))
+    still = _StillTheRouter(IP, (MAC,))
+    before = fakelan.count("mac_at")
+    still.confirm()
+    still.confirm()  # a handout in the window: no second look
+    assert fakelan.count("mac_at") - before == 1
+    still.confirm(fresh=True)  # a login request: looks again
+    assert fakelan.count("mac_at") - before == 2

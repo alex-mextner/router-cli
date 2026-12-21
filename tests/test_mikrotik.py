@@ -901,8 +901,8 @@ def test_reserve_add_aborts_when_a_lease_for_the_mac_or_the_address_appeared() -
 # ── login: the answer must come from the origin that was asked ───────────────
 def test_login_rejects_an_answer_that_ignores_the_credentials() -> None:
     class Impostor(RouterOSFake):
-        """What a redirect to another origin looks like: the transport strips the Authorization
-        header there, and the other server answers a JSON object with a name anyway."""
+        """A host in front of the router (a proxy, a captive page) that answers the identity
+        question with a JSON object whatever the Authorization header says."""
 
         def send(self, request: HttpRequest) -> str:
             self.sent.append(request)
