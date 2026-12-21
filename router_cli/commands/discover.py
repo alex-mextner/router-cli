@@ -29,22 +29,26 @@ import http.client
 import ipaddress
 import json
 import os
+import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .. import credentials, fingerprint, ha_registry, routers
-from .._errors import RouterCliError
+from .._errors import NotLoggedInError, RouterCliError
 from .._vendor.netprint import MdnsService, Signals, SsdpDevice, classify
 from ..config import db_path
 from ..drivers.miwifi import TOPO_GRAPH, MiClient, MiWiFi, merge_clients, parse_mesh_nodes
 from ..http import HttpTransport, is_lan_host, unverified_tls_context
 from ..inventory import Inventory, Sighting, now_iso, to_epoch
 from ..lan import mdns, netbios, netinfo, ssdp, sweep
+from ..lan import world as _world
+from ..models import is_mac, normalize_mac
 from ..scan import DEFAULT_PORTS, check_service, fingerprint_only_ports, scan_hosts
 from . import _common as C
 
@@ -200,6 +204,175 @@ def _known_mesh_nodes() -> list[str]:
         return []
 
 
+# What a node's public init_info must agree with (when the record has it) before an admin
+# password is sent to it; ``model`` must be recorded. The same on every node of one kit.
+IDENTITY_KEYS = ("model", "hardware", "display_name")
+
+
+def _recorded_info(mac: str) -> dict[str, Any] | None:
+    """The ``miwifi_info`` an earlier sweep stored for the node with this MAC."""
+    try:
+        with Inventory() as inv:
+            found = inv.fact(mac, "miwifi_info")
+    except (RouterCliError, OSError, sqlite3.Error):
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def _reported_macs(init: Any) -> set[str]:
+    """The MACs a node's own ``init_info`` claims (no firmware seen so far reports one)."""
+    found: set[str] = set()
+    for key in ("mac", "macaddr"):
+        text = str(init.get(key) or "")
+        if is_mac(text):
+            found.add(normalize_mac(text))
+    return found
+
+
+def _differs_from_record(init: Any, before: dict[str, Any] | None) -> str | None:
+    """Why ``init`` is not the node the ``miwifi_info`` record ``before`` was made for (None:
+    it agrees). The node's own text is shown with ``!r``: it is not trusted."""
+    if not before or not before.get("model"):
+        return "it reports no MAC and nothing recorded earlier says what this node is"
+    now = _info_fact(init) or {}
+    for key in IDENTITY_KEYS:
+        if before.get(key) and before[key] != now.get(key):
+            return f"its {key.replace('_', ' ')} is {now.get(key)!r}, recorded {before[key]!r}"
+    return None
+
+
+def _unverified_node(
+    mac: str, init: Any, seen: str | None, recorded: Callable[[], dict[str, Any] | None]
+) -> str | None:
+    """Why the box at a node's link-local address is not shown to be the node with inventory MAC
+    ``mac`` (None: it is). An EUI-64 address is only a name for the MAC: any device can claim it,
+    so the password is not sent on its strength. Needed, both:
+
+    * ``seen``: the MAC the kernel's neighbour table holds for the address (after the first
+      request) is ``mac``;
+    * the node's own public ``init_info`` agrees: it reports ``mac`` itself (no firmware seen so
+      far does), else model, hardware and display name equal the ``miwifi_info`` recorded for
+      ``mac`` while it was seen at its IPv4 address. A reported MAC that is another one always
+      refuses."""
+    if seen is None:
+        return "the neighbour table has no MAC for that address"
+    if seen != mac:
+        return f"the neighbour table says {seen} answers there"
+    reported = _reported_macs(init)
+    if reported:
+        return None if mac in reported else f"it reports the MAC {sorted(reported)[0]}"
+    return _differs_from_record(init, recorded())
+
+
+@dataclass(frozen=True)
+class _MiTarget:
+    label: str
+    base: str
+    host_header: str | None = None
+    key: tuple[str, str] | None = None  # (MAC, user) of a stored login: asked by its address
+    node: tuple[str, str] | None = None  # (inventory MAC, link-local address): to be verified
+
+
+def _own_login(mac: str) -> tuple[str, str] | None:
+    """The login stored for the node with this MAC (a Xiaomi one), if any."""
+    entry = credentials.entry(mac)
+    if entry is None or not credentials.entry_is_for(entry, "miwifi"):
+        return None
+    user = entry.username or "admin"
+    secret = credentials.password_for(entry.mac, "miwifi", user)
+    return (user, secret) if secret else None
+
+
+class _MeshCollector:
+    """One pass over the nodes of a Xiaomi mesh: what each node answered, which logins a node
+    refused (they are not sent to it a second time in the run) and the first working login,
+    which the other nodes may reuse (the admin password is shared across a mesh)."""
+
+    def __init__(self, timeout: float) -> None:
+        self.timeout = timeout
+        self.views: list[list[MiClient]] = []
+        self.nodes: list[dict[str, Any]] = []
+        self.errors: list[str] = []
+        self.covered: set[str] = set()  # LAN MACs of the nodes already read
+        self.refused: set[tuple[str, str]] = set()  # (stored login's MAC, password) a node refused
+        self.fallback: tuple[str, str] | None = None
+
+    def collect(self, targets: list[_MiTarget]) -> None:
+        for target in targets:
+            if target.node is None:
+                self._ask(target, target.key[0] if target.key else "", None)
+                continue
+            if target.label in self.covered:
+                continue  # already asked by its address
+            mac = target.node[0]
+            entry = credentials.entry(mac)
+            ident = entry.mac if entry else mac
+            own = _own_login(mac)
+            if self._login_for(target, ident, own):  # else: no login to try that was not refused
+                self._ask(target, ident, own)
+
+    def _login_for(
+        self, target: _MiTarget, ident: str, own: tuple[str, str] | None
+    ) -> tuple[str, str] | None:
+        if target.key is not None:
+            secret = credentials.password_for(target.key[0], "miwifi", target.key[1])
+            return (target.key[1], secret) if secret else None
+        for candidate in (own, self.fallback):
+            if candidate and (ident, candidate[1]) not in self.refused:
+                return candidate
+        return None
+
+    def _ask(self, target: _MiTarget, ident: str, own: tuple[str, str] | None) -> None:
+        handed: list[str] = []
+
+        def creds() -> tuple[str, str] | None:
+            found = self._login_for(target, ident, own)
+            if found:
+                handed.append(found[1])
+            return found
+
+        transport = HttpTransport(target.base, timeout=self.timeout, host_header=target.host_header)
+        driver = MiWiFi(transport, creds)
+        try:
+            C.require_detected("miwifi", target.label, transport)  # the password goes to a Xiaomi
+            if self._unproven(target, driver):
+                return
+            view = driver.clients()
+            if target.key is not None and self.fallback is None:
+                self.fallback = self._login_for(target, ident, own)
+            if driver.lan_mac:
+                self.covered.add(driver.lan_mac)
+            self.views.append(view)
+            self.nodes.extend(driver.mesh_nodes())
+        except NotLoggedInError as exc:
+            if handed:
+                self.refused.add((ident, handed[-1]))
+            self.errors.append(f"{target.label}: {exc.what}")
+        except RouterCliError as exc:
+            self.errors.append(f"{target.label}: {exc.what}")
+        finally:
+            with contextlib.suppress(RouterCliError):
+                driver.end_session()
+
+    def _unproven(self, target: _MiTarget, driver: MiWiFi) -> bool:
+        """Over link-local the password goes to the node that was asked for, once it proved who
+        it is: True (and the reason noted) when it has not."""
+        if target.node is None:
+            return False
+        mac, address = target.node
+        why = _unverified_node(
+            mac,
+            driver.init_info(),
+            _world.WORLD.link_local_mac(address),
+            lambda: _recorded_info(mac),
+        )
+        if why:
+            self.errors.append(
+                f"{target.label}: not verified as that node ({why}); no password was sent"
+            )
+        return bool(why)
+
+
 def _collect_miwifi(
     iface: str | None = None,
     known_nodes: list[str] | None = None,
@@ -207,59 +380,29 @@ def _collect_miwifi(
 ) -> tuple[str, list[MiClient], list[dict[str, Any]]]:
     """Every mesh node's client view, merged. The nodes with stored credentials first; then
     each known node none of them turned out to be, over IPv6 link-local (a node's IPv4
-    address may be shared with another device) with the first node's credentials: the admin
-    password is the same across a Xiaomi mesh, and only the root has IPs, names and traffic.
-    One login per node per run, ended with a logout."""
+    address may be shared with another device): with its own stored login when it has one,
+    else with the first node's credentials (the admin password is the same across a Xiaomi
+    mesh, and only the root has IPs, names and traffic). A password goes to a link-local node
+    only once it has shown who it is (:func:`_unverified_node`); one that has not is skipped and
+    named. One login per node per run, ended with a logout."""
     hosts = _miwifi_hosts()
     if not hosts:
         return "no-credentials", [], []
-    views: list[list[MiClient]] = []
-    nodes: list[dict[str, Any]] = []
-    errors: list[str] = []
-    covered: set[str] = set()
-    fallback: tuple[str, str] | None = None
-    targets: list[tuple[str, str, str | None, tuple[str, str] | None]] = []
-    for host, entry in hosts:
-        user = entry.username or "admin"
-        targets.append((host, entry.base_for(host), None, (entry.mac, user)))
+    targets = [
+        _MiTarget(host, entry.base_for(host), key=(entry.mac, entry.username or "admin"))
+        for host, entry in hosts
+    ]
     if iface:
         for nmac in known_nodes if known_nodes is not None else _known_mesh_nodes():
             ll = link_local(nmac, iface)
-            targets.append((nmac, f"https://[{ll}]", "localhost", None))
-
-    def run(label: str, base: str, host_header: str | None, key: tuple[str, str] | None) -> None:
-        nonlocal fallback
-
-        def creds() -> tuple[str, str] | None:
-            if key is None:
-                return fallback
-            secret = credentials.password_for(key[0], "miwifi", key[1])
-            return (key[1], secret) if secret else None
-
-        transport = HttpTransport(base, timeout=timeout, host_header=host_header)
-        driver = MiWiFi(transport, creds)
-        try:
-            C.require_detected("miwifi", label, transport)  # the password goes to a Xiaomi only
-            view = driver.clients()
-            if key is not None and fallback is None:
-                fallback = creds()
-            if driver.lan_mac:
-                covered.add(driver.lan_mac)
-            views.append(view)
-            nodes.extend(driver.mesh_nodes())
-        except RouterCliError as exc:
-            errors.append(f"{label}: {exc.what}")
-        finally:
-            with contextlib.suppress(RouterCliError):
-                driver.end_session()
-
-    for label, base, host_header, key in targets:
-        if key is None and (label in covered or fallback is None):
-            continue  # already asked by its address, or no working credentials to reuse
-        run(label, base, host_header, key)
-    clients = merge_clients(views)
-    status = "ok" if not errors else ("partial: " if clients else "error: ") + "; ".join(errors)
-    return status, clients, nodes
+            targets.append(_MiTarget(nmac, f"https://[{ll}]", "localhost", node=(nmac, ll)))
+    run = _MeshCollector(timeout)
+    run.collect(targets)
+    clients = merge_clients(run.views)
+    status = (
+        "ok" if not run.errors else ("partial: " if clients else "error: ") + "; ".join(run.errors)
+    )
+    return status, clients, run.nodes
 
 
 def _mdns_service(svc: dict[str, Any]) -> MdnsService:

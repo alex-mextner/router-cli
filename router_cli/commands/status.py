@@ -7,6 +7,7 @@ import argparse
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .. import drivers
 from ..drivers.base import Capability
 from ..models import DocsisSummary, Status
 from ..uptime import clock
@@ -80,7 +81,7 @@ def _print_docsis(d: DocsisSummary) -> None:
 
 def _print_status(driver_name: str, status: Status) -> None:
     r = status.router
-    print(f"router     {r.vendor} {r.model}".rstrip() + f"  ({driver_name} @ {r.host})")
+    print(f"router     {drivers.label_of(r.vendor, r.model)}  ({driver_name} @ {r.host})")
     if r.firmware:
         print(f"firmware   {r.firmware}" + (f"  (hardware {r.hardware})" if r.hardware else ""))
     if r.macs:

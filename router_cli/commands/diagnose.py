@@ -331,7 +331,7 @@ def _gateway_report(facts: Facts, driver: BaseDriver) -> devices.DeviceReport:
     unavailable = [str(item) for item in status.extra.get("unavailable") or ()]
     found = {name: _area(driver, name, unavailable) for name in GATEWAY_AREAS}
     router = status.router
-    name = f"{router.vendor or driver.vendor} {router.model}".strip()
+    name = drivers.label_of(router.vendor or driver.vendor, router.model)
     return devices.gateway_report(
         address=facts.gateway or "",
         label=f"{name or driver.title} at {facts.gateway}",

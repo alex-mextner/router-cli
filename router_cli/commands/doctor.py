@@ -254,7 +254,7 @@ def _judge_mac_swap(
 
 def _judge_poll(state: GatewayState, found: tuple[str, str]) -> _Row:
     """The driver that recognises the host is not the one of the inventory's last poll."""
-    label = f"{drivers.get(found[0]).vendor} {found[1]}".strip()
+    label = drivers.describe(*found)
     polled_on = f" ({state.polled_at[:10]})" if state.polled_at else ""
     detail = (
         f"{state.ip} answers as a {label} (driver {found[0]}), but the inventory's last "
@@ -400,7 +400,12 @@ def _session_checks(args: argparse.Namespace, check: Check, base: str, name: str
         if not active:
             return EXIT_PERMISSION
         info = driver.info()
-        check("router", "model", True, f"{info.vendor} {info.model} {info.firmware}".strip())
+        check(
+            "router",
+            "model",
+            True,
+            f"{drivers.label_of(info.vendor, info.model)} {info.firmware}".strip(),
+        )
     except RouterCliError as exc:
         check(
             "router", "session", False, f"{exc.what}: {exc.why}" if exc.why else exc.what, exc.how

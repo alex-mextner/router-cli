@@ -63,6 +63,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import durable
 from ._errors import RouterCliError, UsageError
 from .config import config_dir
 from .models import is_mac, normalize_mac
@@ -254,15 +255,20 @@ def save_file(data: dict[str, Any]) -> Path:
     for section in ("pending", "stale"):
         if not document.get(section):
             document.pop(section, None)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        # codeql[py/clear-text-storage-sensitive-data]
-        # Justified: this file IS the documented credential store (the OS keyring is often
-        # locked on headless machines). It is created 0600 inside a 0700 directory before
-        # anything is written, and load_file() refuses to read it if that ever loosens.
-        handle.write(json.dumps(document, indent=2) + "\n")
-    if sys.platform != "win32":
-        os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
-    os.replace(tmp, p)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            # codeql[py/clear-text-storage-sensitive-data]
+            # Justified: this file IS the documented credential store (the OS keyring is often
+            # locked on headless machines). It is created 0600 inside a 0700 directory before
+            # anything is written, and load_file() refuses to read it if that ever loosens.
+            handle.write(json.dumps(document, indent=2) + "\n")
+            durable.sync(handle)
+        if sys.platform != "win32":
+            os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+        durable.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)  # a failed save must not leave every password in a temp file
+        raise
     return p
 
 

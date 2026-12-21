@@ -89,6 +89,19 @@ def get(name: str) -> type[BaseDriver]:
     return DRIVERS[key]
 
 
+def label_of(vendor: str, model: str = "") -> str:
+    """``"<vendor> <model>"`` with the vendor named once (a model that already carries it, like
+    "Xiaomi Mesh System", is not prefixed again)."""
+    if not vendor or vendor.casefold() in model.casefold():
+        return model or vendor
+    return f"{vendor} {model}".strip()
+
+
+def describe(name: str, model: str = "") -> str:
+    """:func:`label_of` for the vendor of a driver family."""
+    return label_of(get(name).vendor, model)
+
+
 class _OneGetPerPage:
     """The transport of one ``detect`` round: probes that ask for the same page (the login
     page ``/``, for one) share a single GET. Some gateways hang when their web server is
@@ -130,4 +143,13 @@ def detect(transport: Transport) -> tuple[str, str] | None:
     return None
 
 
-__all__ = ["ALIASES", "DRIVERS", "BaseDriver", "Capability", "detect", "get"]
+__all__ = [
+    "ALIASES",
+    "DRIVERS",
+    "BaseDriver",
+    "Capability",
+    "describe",
+    "detect",
+    "get",
+    "label_of",
+]

@@ -99,7 +99,7 @@ def _inspect(host: str, saved_driver: str) -> tuple[str, str, tuple[str, str] | 
                 "the box that answers)",
             )
         return "bound", mac, found, ""
-    label = f"{drivers.get(found[0]).vendor} {found[1]}".strip()
+    label = drivers.describe(*found)
     return (
         "stale",
         mac,

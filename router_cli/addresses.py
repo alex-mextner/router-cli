@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
@@ -33,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import durable
 from ._errors import NetworkError, RouterCliError
 from .config import cache_dir
 from .lan import world as _world
@@ -92,6 +94,12 @@ def previous(macs: Sequence[str]) -> Sighting | None:
     return next((cache[m] for m in macs if m in cache), None)
 
 
+def _private_dir(folder: Path) -> None:
+    """The cache directory, created readable by its owner only (it holds where each router is).
+    One that exists is left as it is: ``ROUTER_CLI_CACHE_DIR`` may name a shared directory."""
+    folder.mkdir(parents=True, exist_ok=True, mode=stat.S_IRWXU)
+
+
 @contextlib.contextmanager
 def _locked() -> Iterator[None]:
     """Serialise the read-modify-write of the cache across processes (``flock`` on a sidecar
@@ -102,7 +110,7 @@ def _locked() -> Iterator[None]:
     import fcntl
 
     lock = cache_path().with_name(FILENAME + ".lock")
-    lock.parent.mkdir(parents=True, exist_ok=True)
+    _private_dir(lock.parent)
     fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -122,7 +130,7 @@ def remember(mac: str, ip: str, via: str) -> None:
 
 
 def _write(mac: str, ip: str, via: str) -> None:
-    cache_path().parent.mkdir(parents=True, exist_ok=True)
+    _private_dir(cache_path().parent)
     cache = load()
     old = cache.get(mac)
     now = _now()
@@ -135,7 +143,8 @@ def _write(mac: str, ip: str, via: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps({"version": 1, "addresses": rows}, indent=2) + "\n")
-        os.replace(name, path)
+            durable.sync(handle)
+        durable.replace(name, path)
     except OSError:
         with contextlib.suppress(OSError):
             os.unlink(name)

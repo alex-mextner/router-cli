@@ -23,6 +23,7 @@ from .._errors import (
     ConfirmationRequired,
     MissingTargetError,
     NetworkError,
+    NotLoggedInError,
     RouterCliError,
     RouterError,
     UsageError,
@@ -100,10 +101,21 @@ def add_router_args(
     g.add_argument("--driver", help="driver name (default: saved profile, then auto-detect)")
     g.add_argument("--user", help="admin user (default: saved profile, then the driver's default)")
     g.add_argument("--timeout", type=float, default=8.0, help="HTTP timeout in seconds (default 8)")
+    add_downgrade_arg(g)
     if all_:
         add_all_arg(g)
     add_session_arg(g)
     p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+
+
+def add_downgrade_arg(g: argparse._ActionsContainer) -> None:
+    g.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="send a stored password over plain http although its login was made over https "
+        "(a typed --host http://... or ROUTER_CLI_HOST=http://... otherwise refuses: the "
+        "password would travel in the clear)",
+    )
 
 
 def add_all_arg(g: argparse._ActionsContainer) -> None:
@@ -277,8 +289,53 @@ def user_required(driver: str, host: str) -> UsageError:
     )
 
 
+def guard_downgrade(
+    args: argparse.Namespace, entry: credentials.Entry | None, base: str, ip: str, source: str
+) -> None:
+    """Refuse to hand the password stored for an https router to the plain-http ``base`` a user
+    typed (``source``: --host, ROUTER_CLI_HOST ...), unless ``--allow-downgrade`` says so; then
+    it says so on stderr. A stored https login is pinned: its endpoint is never rebuilt as http.
+    (``base`` comes from ``http.normalize_base``, which lowercases the scheme: ``HTTP://`` is
+    http to urllib too.)"""
+    if entry is None or not entry.pinned_https or not base.startswith("http://"):
+        return
+    pinned = entry.base_for(ip)
+    if not getattr(args, "allow_downgrade", False):
+        raise UsageError(
+            what=f"{source} names {base}, but the login stored for this router is pinned to "
+            f"{pinned}",
+            why="its password would go over plain http, in the clear; nothing was sent",
+            how=f"use {pinned} (or just the address, which keeps the stored endpoint); to send "
+            "the password over http anyway, add --allow-downgrade",
+        )
+    print(
+        f"router: --allow-downgrade: a login here sends the stored password over plain {base}, "
+        f"not the pinned {pinned}: it travels in the clear",
+        file=sys.stderr,
+    )
+
+
+def _raise_if_stale(ip: str, driver: str, detected: bool) -> None:
+    """The refusal for a command that needs a login at ``ip`` when the only login stored for
+    the address is a stale one (saved for another device): never tried, and named here, so it
+    is not mistaken for "nothing was ever stored". ``detected``: ``driver`` is what GET-only
+    detection named, not one a flag or the environment chose."""
+    stale = next((e for e in credentials.entries(("stale",)) if e.host == ip), None)
+    if stale is None:
+        return
+    now = f"the box now answers as {driver}" if detected else f"the driver in use is {driver}"
+    user = " --user <name>" if driver in USER_REQUIRED else ""
+    raise NotLoggedInError(
+        what=f"a stored {stale.driver} login for this address is stale: {now}",
+        why=(stale.reason or "it was saved for another device") + "; it is not tried",
+        how=f"run `router login --driver {driver} --host {ip}{user}` to store one for this box "
+        f"(`router forget {ip}` drops the stale one)",
+    )
+
+
 def open_driver(args: argparse.Namespace) -> BaseDriver:
     target = resolve_target(args)
+    guard_downgrade(args, target.entry, target.base, target.ip, target.source)
     configured = configured_driver(args, target.entry)
     try:
         transport = _world.WORLD.transport(target.base, float(getattr(args, "timeout", 8.0) or 8.0))
@@ -307,6 +364,8 @@ def open_driver(args: argparse.Namespace) -> BaseDriver:
         found the router; each later one (a renewed session) checks the box again."""
         nonlocal handouts
         found = stored()
+        if found is None and target.entry is None:
+            _raise_if_stale(target.ip, name, detected=configured is None)
         if found and still is not None:
             handouts += 1
             if handouts > 1:
@@ -433,7 +492,7 @@ def judge_driver(
     name, model = found
     if configured is None or configured[0] == name:
         return DriverVerdict(name, True, f"{name} (detected {model})", "")
-    label = f"{drivers.get(name).vendor} {model}".strip()
+    label = drivers.describe(name, model)
     wrong, source = configured
     set_by = {"credentials.json": "stored for this router in credentials.json"}.get(
         source, f"set by {source}"

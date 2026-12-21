@@ -42,7 +42,7 @@ def run(argv: list[str]) -> int:
         C.emit_json(result)
     elif found:
         vendor, model = str(result["vendor"] or ""), str(result["model"])
-        who = f"{vendor} {model}" if vendor and vendor.lower() not in model.lower() else model
+        who = drivers.label_of(vendor, model)
         print(f"{base}: {who} -> driver {result['driver']} ({result['title']})")
     else:
         print(f"{base}: not recognised by any driver (see `router drivers`)")

@@ -165,6 +165,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--user", help=f"admin user (default: {_default_users()})")
     p.add_argument("--name", help="a name for the router (default: its model)")
     p.add_argument("--timeout", type=float, default=8.0)
+    C.add_downgrade_arg(p)
     p.add_argument(
         "--store", choices=("file", "keyring"), default="file", help="where the password goes"
     )
@@ -298,7 +299,7 @@ def _selected_items(selector: str, timeout: float) -> list[Item]:
 # ── the table ────────────────────────────────────────────────────────────────
 def _what(item: Item) -> str:
     if item.found:
-        label = f"{drivers.get(item.found[0]).vendor} {item.found[1]}".strip()
+        label = drivers.describe(*item.found)
         return f"{item.found[0]} ({label})"
     if item.router and item.router.driver and item.stored:
         return item.router.driver
@@ -417,7 +418,7 @@ def _choose_driver(args: argparse.Namespace, item: Item) -> str:
         if found is None or found[0] == name:
             _provenance(item, name, source)
             return name
-        label = f"{drivers.get(found[0]).vendor} {found[1]}".strip()
+        label = drivers.describe(*found)
         raise UsageError(
             what=f"{item.ip} is a {label} (driver {found[0]}), not {name}",
             why=f"{source} names {name}, but that family's GET-only probe does not recognise "
@@ -439,7 +440,7 @@ def _choose_driver(args: argparse.Namespace, item: Item) -> str:
         )
     if stored and stored.driver and not credentials.entry_is_for(stored, found[0]):
         print(
-            f"{item.ip} is a {drivers.get(found[0]).vendor} {found[1]} (driver {found[0]}); "
+            f"{item.ip} is a {drivers.describe(*found)} (driver {found[0]}); "
             f"the login stored for this MAC names {stored.driver}, which the probe contradicts: "
             "not used. Logging in with the one that answers.",
             file=sys.stderr,
@@ -468,6 +469,32 @@ def _open(args: argparse.Namespace, item: Item, name: str) -> Any:
     return C.track(drivers.get(name)(transport, None), args)
 
 
+def _require_identified(item: Item, name: str, transport: Any) -> None:
+    """A stored password is sent only to a box that GET-only detection names as ``name``, asked
+    now (a probe an earlier step could not answer, or answered as nothing known, is no reason to
+    trust the stored driver: a Huawei counts every wrong login against a lockout of three)."""
+    why = "the stored password is only sent to a box that GET-only detection names as " + name
+    how = "check that the router is on and reachable, then run the command again"
+    try:
+        found = drivers.detect(transport)
+    except NetworkError as exc:  # exit 7, like any unreachable router; nothing was sent
+        raise NetworkError(
+            what=f"could not identify the box at {item.ip} ({exc.why or exc.what}), "
+            "no login was sent",
+            why=why,
+            how=how,
+        ) from exc
+    if found is None:
+        raise LoginRefusedError(
+            what=f"could not identify the box at {item.ip} (no driver recognised it), "
+            "no login was sent",
+            why=why,
+            how=how,
+        )
+    if found[0] != drivers.get(name).name:
+        raise C.not_this_box(name, "credentials.json", item.ip, found)
+
+
 def _verify_stored(
     args: argparse.Namespace, item: Item, name: str, stored: credentials.Entry
 ) -> None:
@@ -480,7 +507,9 @@ def _verify_stored(
     secret = credentials.password_for(stored.mac, name, user)
     if not secret:
         raise NothingToSend(what="a stored login without a password", why="", how="log in again")
+    C.guard_downgrade(args, stored, item.endpoint, item.ip, item.host_from or "the address given")
     driver = _open(args, item, name)
+    _require_identified(item, name, driver.transport)
     driver.pin_flow(stored.flow)  # the stored password never goes through a weaker flow
     driver.preflight()
     try:
@@ -658,7 +687,7 @@ def _chosen_name(args: argparse.Namespace, item: Item, info: Any, cls: Any) -> s
     """--name, else the name it already has, else what netprint / the inventory call it, else
     its vendor and model, else its family's title; made unique among the stored routers."""
     stored = item.stored
-    label = f"{info.vendor} {info.model}".strip() if info else ""
+    label = drivers.label_of(info.vendor, info.model) if info else ""
     # a name that is a MAC (an SSID or hostname a device made up) would be matched as a MAC
     # selector: it is never taken over from what a router or the inventory says
     wanted = next(

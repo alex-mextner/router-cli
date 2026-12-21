@@ -803,10 +803,15 @@ def test_a_stored_https_router_that_does_not_answer_is_refused_not_downgraded(
     assert not [b for b in fakelan.bases if b.startswith("http://")]
 
 
-def test_an_explicit_scheme_on_the_command_line_is_the_users_choice(
+def test_an_explicit_http_scheme_is_the_users_choice_only_with_allow_downgrade(
     https_router: HuaweiFake, fakelan: FakeLan
 ) -> None:
-    assert cli.main(["status", "--host", "http://192.168.0.1", "--json"]) == 0
+    """A typed http:// does not beat the stored https pin by itself (the password would go in
+    the clear: ``test_password_handling.py``); with the loud opt-in it is the user's choice."""
+    before = https_router.logins  # the fixture's own login
+    assert cli.main(["status", "--host", "http://192.168.0.1", "--json"]) == 2
+    assert https_router.logins == before
+    assert cli.main(["status", "--host", "http://192.168.0.1", "--allow-downgrade", "--json"]) == 0
     assert fakelan.bases == ["http://192.168.0.1"]
 
 

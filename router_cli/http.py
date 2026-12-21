@@ -290,8 +290,9 @@ def normalize_base(host: str) -> str:
     if not host:
         return ""
     if "://" not in host:
-        host = "http://" + host
-    return host
+        return "http://" + host
+    scheme, _, rest = host.partition("://")
+    return f"{scheme.lower()}://{rest}"  # urllib reads HTTP:// as http://: so must every check
 
 
 def _header_pairs(exc: urllib.error.HTTPError) -> tuple[tuple[str, str], ...]:

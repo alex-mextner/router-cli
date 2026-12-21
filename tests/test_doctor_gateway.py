@@ -24,8 +24,8 @@ from router_cli.lan.sweep import Neighbor
 from router_cli.models import RouterInfo
 
 GATEWAY = "192.168.0.1"
-OLD_UBEE = "40:23:43:00:00:d3"  # an OUI of a Ubee box (made-up device part)
-NEW_HUAWEI = "a0:44:5c:00:00:b8"  # a Huawei OUI (made-up device part)
+OLD_UBEE = "40:23:43:ff:ee:dd"  # a Ubee OUI (the vendor line is looked up); obviously fake tail
+NEW_HUAWEI = "a0:44:5c:ff:ee:dd"  # a Huawei OUI (the vendor line is looked up); fake tail
 HUAWEI = ("huawei_hg8xxx", "HG8145X6-6Te")
 
 

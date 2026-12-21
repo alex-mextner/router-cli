@@ -13,6 +13,7 @@ address lookup); HTTP is only what ``transport`` hands to a caller that asked fo
 
 from __future__ import annotations
 
+import ipaddress
 import time
 from collections.abc import Mapping
 
@@ -54,6 +55,23 @@ class World:
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.05)
+
+    def link_local_mac(self, address: str) -> str | None:
+        """The MAC the kernel's neighbour table holds for an IPv6 link-local ``address``
+        (``fe80::1%eth0``), or None: no entry, or one that did not resolve. No packet is sent:
+        it is what answered the traffic already exchanged with that address, so it is asked
+        after the first request, never instead of one."""
+        host, _, iface = address.partition("%")
+        try:  # the kernel prints fe80::ff:fe00:a0 where link_local() writes fe80::0:ff:fe00:a0
+            canonical = str(ipaddress.IPv6Address(host))
+        except ValueError:
+            return None
+        if not iface:
+            return None
+        found = sweep.neighbors6(iface).get(canonical)
+        if found and found.mac and found.state not in DEAD_STATES:
+            return found.mac
+        return None
 
     def sweep(self) -> dict[str, str]:
         """ICMP + ARP over the local subnet: {ip: mac} of the hosts that ANSWERED (an echo

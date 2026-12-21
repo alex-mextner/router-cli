@@ -39,6 +39,7 @@ class FakeLan(World):
     calls: list[tuple[str, str]] = field(default_factory=list)  # (kind, argument)
     bases: list[str] = field(default_factory=list)  # every base URL a transport was asked for
     down_bases: set[str] = field(default_factory=set)  # base URLs that do not answer
+    link_local: dict[str, str] = field(default_factory=dict)  # fe80::...%iface -> its L2 MAC
 
     def add(
         self,
@@ -91,6 +92,10 @@ class FakeLan(World):
             return None
         self.table[ip] = (device.mac, "REACHABLE")
         return device.mac
+
+    def link_local_mac(self, address: str) -> str | None:
+        self.calls.append(("link_local_mac", address))
+        return self.link_local.get(address)
 
     def sweep(self) -> dict[str, str]:
         self.calls.append(("sweep", ""))

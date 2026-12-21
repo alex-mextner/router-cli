@@ -14,6 +14,7 @@ as a fallback).
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import os
 import select
@@ -140,6 +141,40 @@ def neighbors(iface: str | None = None) -> dict[str, Neighbor]:
                 table[ip] = Neighbor(ip=ip, mac=mac.lower() if mac else None, state=state)
             return table
     return _proc_arp(iface)
+
+
+def _canonical6(address: str) -> str:
+    try:
+        return str(ipaddress.IPv6Address(address))
+    except ValueError:
+        return address.lower()
+
+
+def neighbors6(iface: str) -> dict[str, Neighbor]:
+    """The kernel's IPv6 neighbour table on ``iface``: {address: Neighbor}; no packet is sent
+    (an entry exists once something has talked to the address)."""
+    ip_bin = shutil.which("ip")
+    if not ip_bin:
+        return {}
+    cmd = [ip_bin, "-j", "-6", "neigh", "show", "dev", iface]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False).stdout
+        rows = json.loads(out or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    table: dict[str, Neighbor] = {}
+    for row in rows if isinstance(rows, list) else []:
+        dst = row.get("dst") if isinstance(row, dict) else None
+        if not isinstance(dst, str):
+            continue
+        states = row.get("state") or []
+        mac = row.get("lladdr")
+        table[_canonical6(dst)] = Neighbor(
+            ip=dst,
+            mac=mac.lower() if isinstance(mac, str) else None,
+            state=states[0] if states else "UNKNOWN",
+        )
+    return table
 
 
 def _proc_arp(iface: str | None) -> dict[str, Neighbor]:

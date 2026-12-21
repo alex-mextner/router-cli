@@ -80,8 +80,8 @@ def test_a_swap_a_discover_run_already_saw_is_recorded(inv: Inventory) -> None:
 
 
 def test_the_vendor_is_the_oui_vendor_of_each_mac(inv: Inventory) -> None:
-    saw_gateway(inv, "a0:44:5c:00:00:01", "2026-12-14T08:00:00+00:00")
-    change = inv.gateway_change("40:23:43:00:00:02")
+    saw_gateway(inv, "a0:44:5c:ff:ee:dd", "2026-12-14T08:00:00+00:00")
+    change = inv.gateway_change("40:23:43:ff:ee:dd")
     assert change is not None
     assert change.previous.vendor == "Huawei"
     assert change.vendor and change.vendor != "Huawei"

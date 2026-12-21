@@ -140,7 +140,10 @@ prompt, skips a router that has a login stored (no login is sent to it; `--check
 MACs the router reports included), makes the gateway the default, and writes brand, model and
 name to the inventory. A Xiaomi mesh shares one admin password: after the first node it asks,
 naming each node, whether to try the same password there; each is verified before it is saved.
-A stored driver that the probe contradicts is reported and not used. `--name` and
+A stored driver that the probe contradicts is reported and not used; `--check` sends the stored
+login only to a box the GET-only probe names again right then (a timeout or an unknown answer sends
+nothing). A login stored over https is never sent over a typed `http://` address (`--host`,
+`ROUTER_CLI_HOST`) unless `--allow-downgrade` says so. `--name` and
 `--password-stdin` are for exactly one router. A stored router that is not on the LAN is
 skipped, not an error.
 

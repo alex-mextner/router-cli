@@ -40,6 +40,7 @@ fully typed (mypy strict), zero third-party runtime dependencies.
 | `models.py` | normalized dataclasses + MAC/IP helpers; `Status.uptime_s` (seconds since boot, None when the router does not say) and `format_uptime` are the same on every driver |
 | `uptime.py` | pure arithmetic on a router's uptime readings: a boot time per reading, the distinct boots (`boots`), a daily pattern (`daily_time`) — no I/O |
 | `durations.py` | `human_duration`: an elapsed time as `3 h 12 min` (`units=1`: `3 h`) — the one wording in every command's text; `models.format_uptime` is the Ubee's own fixed uptime text |
+| `durable.py` | fsync the temp file and the directory around `os.replace` (credentials and the address cache write through it) |
 | `credentials.py` | `credentials.json` version 2 (0600/0700): keyed by router MAC, no address in it (writes go through `locked()`, a flock; `no_migration()` for the timer and `doctor --no-router`); `macs` (every MAC the router reports), `default` (MAC or name), `pending` / `stale` sections for what an old file could not bind; an entry belongs to the driver it names (`entry_is_for`); optional `scheme`/`port` (the endpoint the login succeeded on), `flow` (the login flow it succeeded with; ASUS refuses a weaker one) and `access_point` (the device said it is a repeater/node: never the default router); optional OS keyrings (item key `driver:<mac>:user`) |
 | `credentials_legacy.py` | the one-time version 1 (IP-keyed) -> 2 migration (`migrate`: ARP/ICMP + GET-only probes; bound / stale / pending; backup `credentials.json.v1.bak` 0600; a keyring password is copied before the entry moves) and `heal` (pending entries retried at the next use) |
 | `addresses.py` | the disposable address cache (`$XDG_CACHE_HOME/router-cli/addresses.json`, `{mac: {ip, seen_at, via}}`) and `locate`: the verified resolution chain cache -> neighbour table -> inventory history -> subnet sweep -> `discover`; every candidate address must answer ARP/ICMP with one of the router's MACs |
@@ -130,12 +131,18 @@ fully typed (mypy strict), zero third-party runtime dependencies.
 - **A stored login pins its endpoint.** `credentials.json` records the `scheme` / `port` the
   login succeeded on (`Entry.base_for(ip)`); `routers.Target.base` and every command use it, and a
   router pinned to https that does not answer is refused (`_common._pinned_refusal`), never
-  retried over http. An explicit `--host http://...` on the command line is the user's choice.
+  retried over http. A typed `--host http://...` / `ROUTER_CLI_HOST=http://...` does NOT beat the
+  pin: handing the stored password to it is refused (`_common.guard_downgrade`) unless
+  `--allow-downgrade` is given (said on stderr). `login --check` follows the same rule.
 - **A stored password is sent only to a box detection names as its driver.** `_common.open_driver`
   (every command that logs in), `diagnose` and the Xiaomi mesh collection call
   `_common.require_detected` first: GET-only `drivers.detect` must name the stored driver (a
   driver's own `probe` is not enough: OpenWrt's is a loose LuCI match a same-MAC firmware swap
-  still satisfies). A session renewal (a second login request in one command) asks the LAN which
+  still satisfies). `login --check` detects the box right before it sends (`login._require_identified`): a probe that
+  timed out or named nothing sends no login. A Xiaomi node reached over its EUI-64 link-local
+  address is sent a password only after it is verified (`discover._unverified_node`: the
+  neighbour table's MAC and its own init_info / recorded `miwifi_info` agree with the inventory
+  MAC); its own stored login is preferred over the mesh fallback. A session renewal (a second login request in one command) asks the LAN which
   MAC answers at the address again and refuses anything that is not one of the router's.
 - **Router arguments are selectors.** `--router` / the positional router of `login`, `status`,
   `devices`, `uptime`, `doctor`, `forget`: IP, MAC, name, driver, model; ambiguity is an error
