@@ -15,6 +15,7 @@ from huawei_fakes import HuaweiFake
 
 from router_cli import cli, credentials, routers
 from router_cli.inventory import Inventory, Sighting, now_iso
+from router_cli.models import RouterInfo
 
 GATEWAY, H_MAC = "192.168.0.1", "02:00:00:00:01:01"
 NODE_1, M1_MAC = "192.168.0.20", "02:00:00:00:02:20"
@@ -101,6 +102,27 @@ def test_list_shows_every_router_the_lan_offers_and_logs_into_none(
     assert {r["login"] for r in rows.values()} == {"none"}
     assert (world.huawei.logins, world.m1.logins, world.m2.logins) == (0, 0, 0)
     assert credentials.entries() == []
+
+
+def test_the_gateway_name_comes_from_what_answers_not_a_stale_inventory_router(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The old Ubee's polled model sat in the inventory's global router.* keys and was shown
+    for the Huawei gateway that replaced it, mixing the old name into `router login`."""
+    old = RouterInfo(
+        driver="ubee_evw32c",
+        host=GATEWAY,
+        model="EVW32C-0N",
+        vendor="Ubee Interactive Corp.",
+        firmware="2.4.1015-SIP",
+    )
+    with Inventory() as inv:
+        inv.record_poll(old, [], None, at="2026-10-07T19:16:44+00:00")
+    assert cli.main(["login", "--list", "--json"]) == 0
+    out = capsys.readouterr().out
+    rows = {r["ip"]: r for r in json.loads(out)["routers"]}
+    assert rows[GATEWAY]["name"] == "HG8145X6-6Te"
+    assert "EVW32C" not in out and "ubee" not in out.lower()
 
 
 def test_list_text_says_what_netprint_says_about_a_router_without_a_driver(

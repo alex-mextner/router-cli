@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from router_cli import icons, oui
-from router_cli.inventory import Inventory, parse_since
+from router_cli.inventory import Inventory, Sighting, parse_since
 from router_cli.models import Device, Reservation, RouterInfo, is_random_mac, normalize_mac
 from router_cli.scan import favicon, icon_href, title_of
 
@@ -108,6 +108,40 @@ def test_polls_merge(inv: Inventory) -> None:
     assert reserved["reserved_ip"] == "192.168.0.30" and reserved["first_seen"] is None
     assert reserved["random_mac"] is True  # 02:... is locally administered
     json.dumps(devices)  # the contract is plain JSON
+
+
+def test_polled_router_facts_are_shown_only_for_the_polled_macs(inv: Inventory) -> None:
+    """A polled router's model is attached to the gateway only when that MAC answered for the
+    poll: after a gateway swap, the old model must not be shown for the new box."""
+    old = RouterInfo(
+        driver="ubee_evw32c",
+        host="192.168.0.1",
+        model="EVW32C-0N",
+        vendor="Ubee Interactive Corp.",
+        firmware="2.4.1015-SIP",
+    )
+    new = "02:00:00:00:bb:20"
+    inv.record_poll(old, [], None, at="2026-10-07T19:16:44+00:00")
+    inv.record_discovery(
+        [Sighting(new, "192.168.0.1", facts={"net": {"gateway": 1}})],
+        at="2026-12-20T15:52:28+00:00",
+    )
+    before = {d["mac"]: d for d in inv.devices("all")}[new]
+    assert before["model"] is None and "EVW32C" not in json.dumps(before)
+
+    polled = RouterInfo(
+        driver="huawei_hg8xxx",
+        host="192.168.0.1",
+        model="HG8145X6-6Te",
+        vendor="Huawei",
+        firmware="v1",
+        macs=[new],
+    )
+    inv.record_poll(polled, [], None, at="2026-12-21T15:00:00+00:00")
+    after = {d["mac"]: d for d in inv.devices("all")}[new]
+    assert after["model"] == "HG8145X6-6Te" and after["vendor"] == "Huawei"
+    assert after["display_name"] == "Huawei HG8145X6-6Te"
+    assert inv.meta("router.macs") == new
 
 
 def test_a_poll_that_read_nothing_does_not_erase_what_the_inventory_knows(inv: Inventory) -> None:

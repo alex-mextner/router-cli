@@ -22,6 +22,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -30,6 +31,7 @@ from .._errors import RouterCliError, UsageError
 from ..config import db_path
 from ..drivers.base import BaseDriver, Capability
 from ..inventory import FILTERS, Inventory, now_iso, parse_since
+from ..lan import world as _world
 from ..models import Device
 from . import _common as C
 
@@ -82,6 +84,10 @@ def _read_uptime(driver: BaseDriver) -> int | None:
 def update(driver: BaseDriver, resolve: bool = False) -> dict[str, Any]:
     driver.require(Capability.DEVICES)
     info = driver.info()
+    if not info.macs:
+        mac = _world.WORLD.mac_at(info.host)
+        if mac:
+            info = replace(info, macs=[mac])
     uptime = _read_uptime(driver)
     uptime_at = now_iso()
     devices = driver.devices()

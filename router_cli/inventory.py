@@ -414,6 +414,10 @@ class Inventory:
         row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row else None
 
+    def _polled_router_macs(self) -> set[str]:
+        raw = self.meta("router.macs") or ""
+        return {normalize_mac(m) for m in raw.split(",") if m}
+
     def router(self) -> dict[str, str | None]:
         return {k: self.meta(f"router.{k}") for k in ("driver", "model", "host")}
 
@@ -559,6 +563,8 @@ class Inventory:
         self._set_meta("router.driver", info.driver)
         self._set_meta("router.model", info.model)
         self._set_meta("router.host", info.host)
+        macs = list(dict.fromkeys(normalize_mac(m) for m in info.macs if m))
+        self._set_meta("router.macs", ",".join(macs))
         if info.vendor:
             self._set_meta("router.vendor", info.vendor)
         if info.firmware:
@@ -1148,17 +1154,8 @@ class Inventory:
                 names.append(str(r["name"]))
         return names
 
-    def _device_json(
-        self,
-        row: sqlite3.Row,
-        facts: dict[str, Any],
-        own: dict[str, Any],
-        favicons: bool = True,
-    ) -> dict[str, Any]:
-        mac = str(row["mac"])
-        names = self._names(row)
-        hostname = row["alias_name"] or row["hostname"] or (names[0] if names else None)
-        history = [
+    def _history_json(self, mac: str) -> list[dict[str, Any]]:
+        return [
             {"ip": r["ip"], "first_seen": r["first_seen"], "last_seen": r["last_seen"]}
             for r in self.db.execute(
                 "SELECT ip, first_seen, last_seen FROM ip_history "
@@ -1166,10 +1163,9 @@ class Inventory:
                 (mac,),
             )
         ]
-        service_rows = self.db.execute(
-            "SELECT * FROM services WHERE mac = ? ORDER BY port", (mac,)
-        ).fetchall()
-        services = [
+
+    def _services_json(self, rows: list[sqlite3.Row], favicons: bool) -> list[dict[str, Any]]:
+        return [
             {
                 "port": int(r["port"]),
                 "scheme": r["scheme"],
@@ -1182,46 +1178,58 @@ class Inventory:
                 "http_status": r["http_status"],
                 "error": r["error"],
             }
-            for r in service_rows
+            for r in rows
         ]
+
+    def _scan_facts(
+        self, mac: str, facts: dict[str, Any]
+    ) -> tuple[sqlite3.Row | None, list[Any], dict[str, Any]]:
         scan = self.db.execute(
             "SELECT open_ports, banners FROM scans WHERE mac = ?", (mac,)
         ).fetchone()
         open_ports = json.loads(scan["open_ports"]) if scan and scan["open_ports"] else []
         if scan and scan["banners"]:
             facts = {**facts, "banners": json.loads(scan["banners"])}
-        local = own.get(mac)
-        online = bool(row["online"]) or local is not None
+        return scan, open_ports, facts
+
+    def _is_polled_gateway(self, mac: str, facts: dict[str, Any]) -> bool:
+        return bool((facts.get("net") or {}).get("gateway")) and mac in self._polled_router_macs()
+
+    def _device_facts(self, mac: str, facts: dict[str, Any], local: Any) -> dict[str, Any]:
         if local is not None:
             net = dict(facts.get("net") or {})
             net["self"] = 1
             if local.wireless:
                 net["wireless"] = 1
-            facts = {**facts, "net": net, "host": self.host_facts()}
-        elif (facts.get("net") or {}).get("gateway"):
+            return {**facts, "net": net, "host": self.host_facts()}
+        if self._is_polled_gateway(mac, facts):
             router = {f"router.{k}": self.meta(f"router.{k}") for k in ("model", "firmware")}
             router["router.vendor"] = self.meta("router.vendor") or _driver_vendor(
                 self.meta("router.driver")
             )
-            facts = {**facts, "host": {k: v for k, v in router.items() if v}}
-        ha = facts.get("ha") or {}
-        rich_services = [
+            return {**facts, "host": {k: v for k, v in router.items() if v}}
+        return facts
+
+    def _rich_services(
+        self, services: list[dict[str, Any]], rows: list[sqlite3.Row]
+    ) -> list[dict[str, Any]]:
+        return [
             {
                 **s,
                 "markers": json.loads(r["markers"]) if r["markers"] else [],
                 "favicon_hash": r["favicon_hash"],
             }
-            for s, r in zip(services, service_rows, strict=True)
+            for s, r in zip(services, rows, strict=True)
         ]
-        signals = fingerprint.build_signals(
-            mac,
-            row["vendor"],
-            [n for n in names if n != row["alias_name"]],
-            rich_services,
-            open_ports,
-            facts,
-        )
-        result = fingerprint.classify_device(signals, alias=row["alias_name"])
+
+    def _display_names(
+        self,
+        row: sqlite3.Row,
+        result: Any,
+        hostname: str | None,
+        mac: str,
+        local: Any,
+    ) -> tuple[str, str | None]:
         display = result.display_name or hostname or mac
         friendly = result.friendly_name
         if local is not None and not row["alias_name"]:
@@ -1230,28 +1238,36 @@ class Inventory:
             host = socket.gethostname().split(".")[0]
             display = f"{host} ({result.label})" if result.label else host
             friendly = host
-        ip = row["ip"] or row["reserved_ip"]
-        services = _with_expected(
-            services, result.services, ip, online, set(open_ports) if scan else None
-        )
-        link_row = self.db.execute("SELECT * FROM links WHERE mac = ?", (mac,)).fetchone()
-        link = dict(link_row) if link_row else None
-        conn = fingerprint.connection(result, row["vendor"], bool(row["random_mac"]), link, facts)
-        traffic_row = self.db.execute(
+        return display, friendly
+
+    def _link_json(self, mac: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM links WHERE mac = ?", (mac,)).fetchone()
+        return dict(row) if row else None
+
+    def _traffic_json(self, mac: str) -> dict[str, Any] | None:
+        row = self.db.execute(
             "SELECT * FROM traffic WHERE mac = ? ORDER BY t DESC LIMIT 1", (mac,)
         ).fetchone()
-        traffic = (
-            {
-                "rx_bytes": traffic_row["rx_bytes"],
-                "tx_bytes": traffic_row["tx_bytes"],
-                "rx_rate": traffic_row["rx_rate"],
-                "tx_rate": traffic_row["tx_rate"],
-                "updated_at": from_epoch(traffic_row["t"]),
-                "source": traffic_row["source"],
-            }
-            if traffic_row
-            else None
-        )
+        if row is None:
+            return None
+        return {
+            "rx_bytes": row["rx_bytes"],
+            "tx_bytes": row["tx_bytes"],
+            "rx_rate": row["rx_rate"],
+            "tx_rate": row["tx_rate"],
+            "updated_at": from_epoch(row["t"]),
+            "source": row["source"],
+        }
+
+    def _device_icon(
+        self,
+        row: sqlite3.Row,
+        names: list[str],
+        services: list[dict[str, Any]],
+        result: Any,
+    ) -> str | None:
+        if row["alias_icon"]:
+            return str(row["alias_icon"])
         legacy = icons.Facts(
             vendor=row["vendor"],
             hostnames=names,
@@ -1260,12 +1276,56 @@ class Inventory:
             ports=[s["port"] for s in services],
             random_mac=bool(row["random_mac"]),
         )
-        icon = (
-            row["alias_icon"]
-            or icons.choose_user(legacy)
-            or (result.icon if result.category != "unknown" else None)
-            or icons.choose(legacy)
+        user = icons.choose_user(legacy)
+        if user:
+            return user
+        if result.category != "unknown" and result.icon:
+            return str(result.icon)
+        return icons.choose(legacy)
+
+    def _device_json(
+        self,
+        row: sqlite3.Row,
+        facts: dict[str, Any],
+        own: dict[str, Any],
+        favicons: bool = True,
+    ) -> dict[str, Any]:
+        mac = str(row["mac"])
+        names = self._names(row)
+        hostname = row["alias_name"] or row["hostname"] or (names[0] if names else None)
+        history = self._history_json(mac)
+        service_rows = self.db.execute(
+            "SELECT * FROM services WHERE mac = ? ORDER BY port", (mac,)
+        ).fetchall()
+        services = self._services_json(service_rows, favicons)
+        scan, open_ports, facts = self._scan_facts(mac, facts)
+        local = own.get(mac)
+        online = bool(row["online"]) or local is not None
+        facts = self._device_facts(mac, facts, local)
+        ha = facts.get("ha") or {}
+        signals = fingerprint.build_signals(
+            mac,
+            row["vendor"],
+            [n for n in names if n != row["alias_name"]],
+            self._rich_services(services, service_rows),
+            open_ports,
+            facts,
         )
+        result = fingerprint.classify_device(signals, alias=row["alias_name"])
+        display, friendly = self._display_names(row, result, hostname, mac, local)
+        ip = row["ip"] or row["reserved_ip"]
+        services = _with_expected(
+            services, result.services, ip, online, set(open_ports) if scan else None
+        )
+        conn = fingerprint.connection(
+            result,
+            row["vendor"],
+            bool(row["random_mac"]),
+            self._link_json(mac),
+            facts,
+        )
+        traffic = self._traffic_json(mac)
+        icon = self._device_icon(row, names, services, result)
         location = (facts.get("miwifi_topo") or {}).get("locale") or ha.get("area")
         return {
             "mac": mac,
