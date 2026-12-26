@@ -121,7 +121,8 @@ it names one (`Archer AX50`, `TL-WR841N`), else `TP-Link router`.
   `tp_link_crypto.py` (stdlib only; AES is checked against the NIST SP 800-38A vector).
 - Legacy: one `GET /userRpm/LoginRpm.htm?Save=Save` with the cookie (a timeout of the status check that follows is exit 7, not a rejected password); the answer names the
   `/<16 letters>/userRpm/Index.htm` page, whose letters prefix every later path.
-- **One attempt.** A login is sent once and never retried; the router locks its login after
+- **One attempt per password.** A login is sent once and never resent automatically; `router login`
+  asks again interactively after a rejection. The router locks its login after
   repeated bad passwords, and the answer's `failureCount` / `attemptsAllowed` / `remainTime` are
   shown in the error. If the router drops a session that had already answered (HTTP 401/403 or
   an expiry error code) **and the status page the login read is refused as well** (a page

@@ -341,11 +341,7 @@ def locate(router: Router, *, deep: bool = True, announce: bool = True) -> addre
 
 
 def host_part(raw: str) -> str:
-    return (
-        credentials.host_key(raw).split("/", 1)[0].rsplit(":", 1)[0]
-        if ":" in credentials.host_key(raw)
-        else credentials.host_key(raw).split("/", 1)[0]
-    )
+    return credentials.host_address(raw)
 
 
 def _endpoint_at(entry: credentials.Entry, ip: str, port: int) -> str:
@@ -670,7 +666,7 @@ def candidates(*, probe: bool = True) -> list[Candidate]:
         roster.probe(web_serving)
     # a stored login saved for a device that is no longer the one at an address
     for e in credentials.entries(("stale",)):
-        hit = roster.by_ip.get(e.host)
+        hit = roster.by_ip.get(credentials.host_address(e.host))
         if hit:
             hit.stale = e
     return sorted(roster.cands, key=lambda c: _ip_key(c.ip))

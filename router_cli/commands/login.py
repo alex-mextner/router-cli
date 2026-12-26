@@ -14,11 +14,14 @@ login is sent to it (its GET-only look still happens; ``--check`` tries the stor
 ``--refresh`` or ``--password-stdin`` replaces it): a Huawei login ends the browser's admin
 session and a wrong password spends one of its three attempts. The password is read with
 getpass (or one line from stdin with ``--password-stdin``, for one router), checked by logging
-in ONCE, and only then written to ``credentials.json`` (0600, in a 0700 directory) keyed by
-the router's MAC, with its driver, user and every MAC it reports. With ``--store keyring`` the
-password goes to the OS keyring instead and the file keeps only the rest. It never appears in
-argv, the environment or any output. What the login learned (MACs, brand, model, name) is
-written to the inventory.
+in with one attempt, and only then written to ``credentials.json`` (0600, in a 0700 directory)
+keyed by the router's MAC, with its driver, user and every MAC it reports. A rejected typed
+password is asked for again immediately for the same router without resending it automatically;
+a driver preflight runs before every new prompt, so a lockout boundary stops the retry and
+``--password-stdin`` makes one attempt. A successful login removes a stale login left at that
+address by an earlier device. With ``--store keyring`` the password goes to the OS keyring
+instead and the file keeps only the rest. It never appears in argv, the environment or any
+output. What the login learned (MACs, brand, model, name) is written to the inventory.
 """
 
 from __future__ import annotations
@@ -53,6 +56,7 @@ SUMMARY = "log into the routers on the LAN (or the one named) and store the pass
 
 # A Xiaomi mesh shares one admin password across its nodes.
 SHARED_PASSWORD_DRIVERS = frozenset({"miwifi"})
+MAX_PASSWORD_ATTEMPTS = 3
 ISSUES_URL = "https://github.com/alex-mextner/router-cli/issues"
 
 
@@ -77,8 +81,9 @@ IP, a MAC of the router, a name, a driver, a model) or --only; `--list` prints t
 stops without sending a login:
   name  mac  address  driver/model  login (none / stored / stale / stored, not on the LAN)
 `--list --check` also tries each stored login once (ok / stored-but-failing): a real login per
-router, so it is opt-in. A name or MAC that matches several routers is an error that lists
-them; a driver or a model selects the whole group.
+router, so it is opt-in. A stale login left for this address by an earlier device is not shown
+as this router's login and is removed after a successful login here. A name or MAC that matches
+several routers is an error that lists them; a driver or a model selects the whole group.
 A router netprint recognises but no driver speaks is listed with what netprint says; report
 it at {ISSUES_URL}.
 
@@ -92,8 +97,10 @@ what it does for each, in this order:
   3. asks for the password: hidden at the prompt, or one line of stdin with --password-stdin
      (one router; never in argv or the environment). For a Xiaomi mesh it offers the same
      password for the other nodes
-  4. logs in ONCE. A wrong password is never retried, and nothing is stored unless the login
-     worked
+  4. sends each password with one login. After a rejected typed password it looks again
+     (preflight) and asks for another one immediately, but never resends the rejected password
+     automatically and stops at the driver's lockout boundary; --password-stdin never re-reads.
+     Nothing is stored unless the login worked
   5. stores the router under its MAC (the one ARP shows for its address: Linux's neighbour
      table; a router that shows none cannot be logged into, and nothing is asked), with driver,
      user and password in credentials.json (chmod 600), or the password in the OS keyring with
@@ -107,8 +114,9 @@ the user defaults to {_default_users()}.
 Huawei ONT gateways (EchoLife HG8145X6, HG8145V5, HG8245 ...):
   router login --driver huawei_hg8xxx --host 192.168.0.1 --user root
   The password is the web page's one (often on the device's label, or from your ISP). The
-  gateway locks its login after 3 bad attempts: router-cli sends yours once, and refuses to
-  spend the last spare attempt (log in once in a browser to reset the counter, then run this
+  gateway locks its login after 3 bad attempts: router-cli tries each password once, asks again
+  after a rejection only while it will not spend the last spare attempt, and never resends a
+  rejected password automatically (log in once in a browser to reset the counter, then run this
   again). A login ends other sessions of the same account, so a browser on the admin pages is
   logged out.
 
@@ -266,6 +274,13 @@ def _upgraded_base(asked: str, transport: Any) -> str:
     return used if upgraded else asked
 
 
+def _stale_at(ip: str) -> credentials.Entry | None:
+    return next(
+        (e for e in credentials.entries(("stale",)) if credentials.host_address(e.host) == ip),
+        None,
+    )
+
+
 def _raw_item(host: str, source: str, timeout: float) -> Item:
     """A raw address: its MAC is learned and the GET-only probes are asked (an unreachable
     host is a NetworkError here, before any prompt)."""
@@ -278,6 +293,7 @@ def _raw_item(host: str, source: str, timeout: float) -> Item:
         router=target.router,
         found=found,
         host_from=source,
+        stale=_stale_at(target.ip),
         gateway=target.ip == _world.WORLD.gateway(),
         # where the probes ended up: a router that redirects http to https is asked over https
         # from here on, not over the http address that was typed
@@ -317,8 +333,6 @@ def _state(item: Item, args: argparse.Namespace, check: bool) -> str:
     costs one real login per router (a Huawei's ends the browser's session and a wrong password
     spends one of its three attempts), so it is never done unasked."""
     stored = item.stored
-    if item.stale and not stored:
-        return "stale"
     if stored is None:
         return "none"
     if not item.reachable or not item.ip:
@@ -447,12 +461,6 @@ def _choose_driver(args: argparse.Namespace, item: Item) -> str:
             f"{item.ip} is a {drivers.describe(*found)} (driver {found[0]}); "
             f"the login stored for this MAC names {stored.driver}, which the probe contradicts: "
             "not used. Logging in with the one that answers.",
-            file=sys.stderr,
-        )
-    if item.stale:
-        print(
-            f"{item.ip}: the {item.stale.driver} login saved for this address is stale "
-            f"({item.stale.reason}); it is not used (`router forget {item.ip}` removes it)",
             file=sys.stderr,
         )
     _provenance(item, found[0], "the GET-only probe")
@@ -589,34 +597,91 @@ def _stored_login_is_enough(args: argparse.Namespace, item: Item, name: str) -> 
     return "already-ok"
 
 
+def _preflight_before_prompt(driver: Any) -> None:
+    try:
+        driver.preflight()
+    except LoginRefusedError as stop:
+        raise LoginRefusedError(stop.what, stop.why, f"{stop.how}; nothing was stored") from stop
+
+
+def _ask_own_password(
+    args: argparse.Namespace,
+    item: Item,
+    user: str,
+    name: str,
+    driver: Any,
+    exc: NotLoggedInError,
+) -> str:
+    """After a rejected shared password: check the lockout and ask for this router's own."""
+    try:
+        _preflight_before_prompt(driver)
+    except LoginRefusedError:
+        print(
+            f"{item.ip}: the shared password was not accepted ({exc.what}); "
+            "not asking for another one",
+            file=sys.stderr,
+        )
+        raise
+    print(
+        f"{item.ip}: the shared password was not accepted ({exc.what}); asking for "
+        "this router's own",
+        file=sys.stderr,
+    )
+    return _read_password(args, user, item, name)
+
+
+def _next_password(
+    args: argparse.Namespace,
+    item: Item,
+    user: str,
+    name: str,
+    driver: Any,
+    exc: NotLoggedInError,
+    attempts: int,
+) -> str:
+    """After a rejected typed password: refuse at the cap or lockout, else ask for a new one."""
+    if args.password_stdin:
+        raise NotLoggedInError(exc.what, exc.why, f"{exc.how}; nothing was stored") from exc
+    if attempts >= MAX_PASSWORD_ATTEMPTS:
+        raise NotLoggedInError(
+            exc.what,
+            exc.why,
+            f"{exc.how}; stopped after {attempts} attempts; nothing was stored",
+        ) from exc
+    try:
+        _preflight_before_prompt(driver)
+    except LoginRefusedError:
+        print(f"{item.ip}: the password was not accepted ({exc.what}: {exc.why})", file=sys.stderr)
+        raise
+    print(
+        f"{item.ip}: the password was not accepted ({exc.what}: {exc.why}); asking again",
+        file=sys.stderr,
+    )
+    return _read_password(args, user, item, name)
+
+
 def _authenticate(
     args: argparse.Namespace, item: Item, name: str, user: str, shared: Shared, driver: Any
 ) -> tuple[str, bool]:
-    """Log in once with a password: the one the user approved for this router, else one typed.
-    Returns (the password, whether it was typed). A shared password this router rejects falls
-    back to asking for its own."""
+    """Log in with one password at a time. A shared password this router rejects falls back to
+    asking for its own. A rejected typed password is asked again immediately, up to the cap and
+    only while the driver's preflight allows another attempt; stdin is never re-read."""
     typed = False
     password, approved = shared.get(name, ("", set()))
     if not password or item.mac not in approved:
         password, typed = _read_password(args, user, item, name), True
-    try:
-        driver.login(user, password)
-    except NotLoggedInError as exc:
-        if typed:
-            raise NotLoggedInError(exc.what, exc.why, f"{exc.how}; nothing was stored") from exc
-        print(
-            f"{item.ip}: the shared password was not accepted ({exc.what}); asking for this "
-            "router's own",
-            file=sys.stderr,
-        )
-        password, typed = _read_password(args, user, item, name), True
+    attempts = 0
+    while True:
+        attempts += 1
         try:
             driver.login(user, password)
-        except NotLoggedInError as again:
-            raise NotLoggedInError(
-                again.what, again.why, f"{again.how}; nothing was stored"
-            ) from again
-    return password, typed
+            return password, typed
+        except NotLoggedInError as exc:
+            if not typed:
+                password = _ask_own_password(args, item, user, name, driver, exc)
+                typed = True
+            else:
+                password = _next_password(args, item, user, name, driver, exc, attempts)
 
 
 def _offer_sharing(
@@ -678,6 +743,8 @@ def _login(
     if typed:
         _offer_sharing(args, name, password, others, shared)
     where, path, chosen = _learn(args, item, name, cls, user, password, driver, endpoint)
+    if item.stale is not None:
+        credentials.remove_stale(item.ip)
     row.update(status="stored", verified=True, stored_in=where, file=str(path), name=chosen)
     return row
 
@@ -789,23 +856,32 @@ def _learn(
 
 
 # ── output ───────────────────────────────────────────────────────────────────
-def _report(row: dict[str, Any], title: str) -> None:
-    if row["status"] == "already-stored":
+def _report(row: dict[str, Any]) -> None:
+    host, name = row["host"], row["name"]
+    status = row["status"]
+    if status == "stored":
+        where = row["stored_in"]
+        storage = f"file ({row['file']}, mode 0600)" if where == "file" else f"{where} keyring"
         print(
-            f"{row['host']} ({row['name']}): a login is stored; no login was sent "
-            "(`--check` tries it, `--refresh` replaces it)"
+            f"stored: logged in to {host} as {row['user']} "
+            f"({name}, {row['driver']}); password stored in {storage}"
         )
-        return
-    if row["status"] == "already-ok":
-        print(f"{row['host']} ({row['name']}): the stored login still works; left as it is")
-        return
-    where = row["stored_in"]
-    print(f"logged in to {row['host']} as {row['user']} ({title})")
-    print(
-        f"password stored in {where}"
-        + (f" ({row['file']}, mode 0600)" if where == "file" else "")
-        + f" for router {row['name']}"
-    )
+    elif status == "already-ok":
+        print(f"ok: {host} ({name}): the stored login still works; left as it is")
+    elif status == "already-stored":
+        print(
+            f"skipped: {host} ({name}): login already stored; no login was sent "
+            "(`--check` tests it, `--refresh` replaces it)"
+        )
+    elif status == "no-driver":
+        print(
+            f"skipped: {host} ({name}): no driver (netprint says: "
+            f"{row.get('netprint') or 'unknown'}); see `router drivers`, else {ISSUES_URL}"
+        )
+    elif status == "absent":
+        print(f"skipped: {name}: stored login, not on the LAN now; no login was sent")
+    elif status == "failed":
+        print(f"failed: {host or name} ({name}): {row.get('error') or 'login failed'}")
 
 
 def _items_for(args: argparse.Namespace) -> tuple[list[Item], bool]:
@@ -876,8 +952,8 @@ def _process(
         try:
             row = _process_one(args, item, single, shared, _mesh_peers(args, items[n + 1 :]))
             rows.append(row)
-            if row["status"] in ("stored", "already-ok", "already-stored") and not args.json:
-                _report(row, drivers.get(row["driver"]).title)
+            if not args.json:
+                _report(row)
         except NoTerminal:
             raise
         except RouterCliError as exc:
@@ -886,6 +962,8 @@ def _process(
             first_failure = first_failure or exc.exit_code
             rows.append(_failed_row(item, exc))
             print(exc.render(), file=sys.stderr)
+            if not args.json:
+                _report(rows[-1])
         finally:
             C.end_sessions()
     return rows, first_failure
@@ -895,10 +973,8 @@ def _process_one(
     args: argparse.Namespace, item: Item, single: bool, shared: Shared, others: list[Item]
 ) -> dict[str, Any]:
     if not item.ip and not single:
-        print(f"{item.name}: stored login, not on the LAN now; skipped", file=sys.stderr)
         return {"host": None, "mac": item.mac, "name": item.name, "status": "absent"}
     if not item.found and not single and not (item.stored and item.stored.driver):
-        _say_no_driver(item)
         return _no_driver_row(item)
     return _login(args, item, shared, others)
 
@@ -913,16 +989,34 @@ SUMMARY_LABELS = (
 )
 
 
+def _row_label(row: dict[str, Any]) -> str:
+    host, name = row.get("host"), str(row.get("name") or "")
+    if host and name and name != host:
+        return f"{name} ({host})"
+    return name or str(host or row.get("mac") or "?")
+
+
+def _status_count(rows: list[dict[str, Any]], status: str) -> int:
+    return sum(1 for r in rows if r["status"] == status)
+
+
+def _outcome_names(rows: list[dict[str, Any]], statuses: tuple[str, ...]) -> str:
+    return ", ".join(_row_label(r) for r in rows if r["status"] in statuses)
+
+
 def _print_summary(rows: list[dict[str, Any]]) -> None:
-    counts = [(label, sum(1 for r in rows if r["status"] == st)) for label, st in SUMMARY_LABELS]
-    print("\n" + ", ".join(f"{n} {label}" for label, n in counts if n) + ".")
-
-
-def _print_routers(items: list[Item], args: argparse.Namespace) -> None:
-    """The table of what will be logged into, before any password is asked."""
-    states = {(i.mac or i.ip): _state(i, args, check=False) for i in items}
-    print(C.table(["name", "mac", "address", "driver", "login"], _table(items, states)))
-    print()
+    parts = []
+    for label, status in SUMMARY_LABELS:
+        n = _status_count(rows, status)
+        if n:
+            parts.append(f"{n} {label}")
+    print("\nsummary: " + ", ".join(parts) + ".")
+    succeeded = _outcome_names(rows, ("stored", "already-ok"))
+    if succeeded:
+        print(f"succeeded: {succeeded}")
+    failed = _outcome_names(rows, ("failed",))
+    if failed:
+        print(f"failed: {failed}")
 
 
 def _print_outcome(rows: list[dict[str, Any]], single: bool) -> None:
@@ -944,8 +1038,6 @@ def run(argv: list[str]) -> int:
     if args.list:
         return _list(args, items)
     _one_router_only(args, len(items))
-    if not (single or args.json):
-        _print_routers(items, args)
     rows, first_failure = _process(args, items, single)
     if args.json:
         C.emit_json(rows[0] if single and len(rows) == 1 else {"routers": rows})
@@ -962,14 +1054,6 @@ def _no_driver_row(item: Item) -> dict[str, Any]:
         "status": "no-driver",
         "netprint": item.netprint or None,
     }
-
-
-def _say_no_driver(item: Item) -> None:
-    print(
-        f"{item.ip} ({item.name}): no driver (netprint says: {item.netprint or 'unknown'}); "
-        f"skipped. Is there one for it yet? `router drivers`; else {ISSUES_URL}",
-        file=sys.stderr,
-    )
 
 
 def _list_row(item: Item, state: str) -> dict[str, Any]:

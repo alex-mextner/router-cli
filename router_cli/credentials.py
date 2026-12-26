@@ -78,6 +78,16 @@ def host_key(host: str) -> str:
     return host.strip().split("://", 1)[-1].rstrip("/")
 
 
+def host_address(raw: str) -> str:
+    """The address part of a host key, without scheme, path or port."""
+    key = host_key(raw).split("/", 1)[0]
+    if key.startswith("["):
+        return key.split("]", 1)[0] + "]"
+    if key.count(":") == 1:
+        return key.rsplit(":", 1)[0]
+    return key
+
+
 def key_for(driver: str, ident: str, user: str) -> str:
     """The keyring item of a login: ``ident`` is the router's MAC (an old address for a
     pending / stale entry)."""
@@ -584,6 +594,43 @@ def remove(key: str) -> list[str]:
         return _remove(key)
 
 
+def remove_stale(host: str, *, driver: str = "") -> list[str]:
+    """Remove a stale entry left for ``host`` by another device, optionally for one driver.
+    Pending and stored logins are never touched; returns what was removed."""
+    wanted = host_address(host)
+    with locked():
+        data = load_file()
+        keys = [
+            stored
+            for stored, raw in data["stale"].items()
+            if host_address(str(stored)) == wanted
+            and isinstance(raw, dict)
+            and (not driver or str(raw.get("driver") or "") == driver)
+        ]
+        if not keys:
+            return []
+        found = [(key, data["stale"].pop(key)) for key in keys]
+        removed = ["file"]
+        save_file(data)
+        for key, raw in found:
+            removed = _forget_removed(
+                removed,
+                str(raw.get("driver", "")),
+                str(key),
+                str(raw.get("username", "")),
+            )
+        return removed
+
+
+def _forget_removed(removed: list[str], driver: str, ident: str, user: str) -> list[str]:
+    for store_ in keyring_stores():
+        if store_.available():
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                if store_.delete(key_for(driver, ident, user)):
+                    removed.append(store_.name)
+    return removed
+
+
 def _take_out(data: dict[str, Any], key: str) -> tuple[str, str, Any]:
     """Pop the entry ``key`` names from the document: (section, identity, the record)."""
     if is_mac(key):
@@ -609,13 +656,12 @@ def _remove(key: str) -> list[str]:
     if section == "routers" and default in (ident, str(found.get("name", ""))):
         data["default"] = ""
     save_file(data)
-    driver, user = str(found.get("driver", "")), str(found.get("username", ""))
-    for store_ in keyring_stores():
-        if store_.available():
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                if store_.delete(key_for(driver, ident, user)):
-                    removed.append(store_.name)
-    return removed
+    return _forget_removed(
+        removed,
+        str(found.get("driver", "")),
+        ident,
+        str(found.get("username", "")),
+    )
 
 
 # ── OS keyrings (optional) ───────────────────────────────────────────────────

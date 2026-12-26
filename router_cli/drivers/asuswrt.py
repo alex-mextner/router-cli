@@ -30,8 +30,9 @@ THE LOCKOUT, AND WHY THE FLOW IS NEVER GUESSED
     The firmware counts bad logins: from the second one it demands a CAPTCHA, the 5th locks the
     login for a while (``error_status`` 7), the 10th locks it until a factory reset (11). A
     legacy login sent to a v2 router is counted as a bad one, so the flow is read from the login
-    page first and never guessed. A login is sent ONCE and never retried; ``preflight`` (what
-    ``router login`` runs before the password prompt) refuses a login that is locked, shows a
+    page first and never guessed. Each password gets ONE login attempt and is never resent
+    automatically; ``router login`` asks again after a rejection only while ``preflight`` (run
+    before every new prompt) allows another attempt. It refuses a login that is locked, shows a
     CAPTCHA (``error_num >= 2``), is blocked by another signed-in admin (9) or warns that one
     more failure locks it.
 
@@ -223,8 +224,8 @@ class AsusWRT(BaseDriver):
     notes: ClassVar[list[str]] = [
         "verified against fixtures only; no ASUS router was available while writing it",
         "the login flow (legacy login.cgi or nonce-based login_v2.cgi) is read from the login "
-        "page and sent once, never retried: the firmware demands a CAPTCHA after 2 bad logins "
-        "and locks after 5 and 10",
+        "page and each password is sent once; the firmware demands a CAPTCHA after 2 bad logins "
+        "and locks after 5 and 10, so router-cli stops before that",
         "one admin session per login: router-cli signs out of the session it opened; a browser "
         "that is signed in can block the login (error 9)",
         "reads: POST /appGet.cgi hooks (nvram_get, uptime, get_clientlist); static DHCP writes "
@@ -360,8 +361,8 @@ class AsusWRT(BaseDriver):
         self._check_login_page(page)
         return (
             f"{self.vendor} {page.model or 'router'}: {page.flow} login; the router locks its "
-            "login after repeated bad attempts, router-cli sends your password once and never "
-            "retries"
+            "login after repeated bad attempts, router-cli tries each password once and asks "
+            "again after a rejection only while the router allows another attempt"
         )
 
     def pin_flow(self, flow: str) -> None:
@@ -527,7 +528,8 @@ class AsusWRT(BaseDriver):
             return NotLoggedInError(
                 what="the ASUS router rejected the login",
                 why="wrong user name or password (error 3); the router counts this",
-                how="check the user (usually admin) and password; router-cli does not retry",
+                how="check the user (usually admin) and password; a typed password is asked "
+                "again without resending the rejected one, while the router allows it",
             )
         if status == TRY_AGAIN:
             return NotLoggedInError(
@@ -560,7 +562,10 @@ class AsusWRT(BaseDriver):
         )
 
     def _rejected(self, before: LoginPage) -> RouterCliError:
-        how = "check the user (usually admin) and password; router-cli does not retry"
+        how = (
+            "check the user (usually admin) and password; a typed password is asked again "
+            "without resending the rejected one, while the router allows it"
+        )
         try:
             after = self._login_page()
         except RouterCliError:

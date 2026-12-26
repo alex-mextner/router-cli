@@ -50,7 +50,7 @@ def test_login_looks_first_sends_one_hashed_post_and_stores_by_mac(
 ) -> None:
     assert cli.main(ARGV) == 0
     out, err = capsys.readouterr()
-    assert "challenge-response login" in err and "never retries" in err
+    assert "challenge-response login" in err and "asks again after a rejection" in err
     assert prompt.asked == [f"password for admin@{HOST} (keenetic): "]
     assert f"logged in to {HOST} as admin" in out
     entry = credentials.entry(MAC)
@@ -64,13 +64,13 @@ def test_login_looks_first_sends_one_hashed_post_and_stores_by_mac(
     assert credentials.entry("02:00:00:00:10:01") == entry
 
 
-def test_a_wrong_password_is_one_attempt_and_nothing_is_stored(
+def test_a_wrong_password_is_asked_again_up_to_the_cap_and_nothing_is_stored(
     lan: KeeneticFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
 ) -> None:
     prompt.reply = "wrong"
     assert cli.main(ARGV) != 0
     assert "rejected the login" in capsys.readouterr().err
-    assert lan.logins == 1 and credentials.entry(MAC) is None
+    assert lan.logins == 3 and len(prompt.asked) == 3 and credentials.entry(MAC) is None
 
 
 def test_an_ndw4_only_router_is_refused_before_the_password_is_asked(

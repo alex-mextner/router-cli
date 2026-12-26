@@ -59,7 +59,7 @@ and the GET-only driver probes — nothing that logs in:
 | the address | the entry becomes |
 | --- | --- |
 | answers, and the driver saved for it recognises it | a router keyed by its MAC |
-| answers, and **another** vendor's probe recognises it (a Ubee entry, a Huawei now) | `stale`: kept, **never used**, reported once, removed with `router forget <old address>` |
+| answers, and **another** vendor's probe recognises it (a Ubee entry, a Huawei now) | `stale`: kept, **never used**, not shown as the new router's login, removed after a successful login there (or with `router forget <old address>`) |
 | does not answer, or answers ARP but not HTTP | `pending` under the old address, retried at the next use, never silently deleted |
 
 The old file is first copied to `credentials.json.v1.bak` (0600); a password in an OS keyring
@@ -131,7 +131,7 @@ access point / network gear; the default gateway; and web hosts whose GET-only d
 matches. An address the inventory remembers is only a hint: the LAN is asked which MAC answers
 there, and a box that is not the one the inventory described is not offered. Login state:
 `none`, `stored` (a login is stored; not tried), `stale`, `stored, not on the LAN`; with
-`--check` the stored login is tried once and the state is `ok` or `stored-but-failing`. A login
+`--check` the stored login is tried once and the state is `ok` or `stored-but-failing`. A stale entry for an earlier device at that address is not shown as the router's login and is removed after a successful login. A login
 that cannot be sent at all (a FRITZ!Box entry with no user name) is `incomplete`, never
 `stored-but-failing`; `router login --user <name>` completes it. `--list`
 alone sends no login (a Huawei login ends the browser's admin session, and a wrong password
@@ -139,8 +139,8 @@ spends one of its three attempts). A router netprint recognises but no driver sp
 as `no driver (netprint says: …)` and skipped (an issue link is printed).
 
 For each router it says where the host and driver came from, refuses a locked login before the
-prompt, skips a router that has a login stored (no login is sent to it; `--check` tries the stored login, `--refresh` / `--password-stdin` replace it), logs in once, stores only on success (the
-MACs the router reports included), makes the gateway the default, and writes brand, model and
+prompt, skips a router that has a login stored (no login is sent to it; `--check` tries the stored login, `--refresh` / `--password-stdin` replace it), sends each password with one login (a rejected typed password is asked again after preflight while the driver allows another attempt; stdin is never re-read), stores only on success (the
+MACs the router reports included), removes a stale entry at that address, makes the gateway the default, and writes brand, model and
 name to the inventory. A Xiaomi mesh shares one admin password: after the first node it asks,
 naming each node, whether to try the same password there; each is verified before it is saved.
 A stored driver that the probe contradicts is reported and not used; `--check` sends the stored

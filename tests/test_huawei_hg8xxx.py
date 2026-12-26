@@ -354,7 +354,8 @@ def test_the_preflight_reads_the_login_page_and_sends_nothing_else() -> None:
     note = driver_for(fake).preflight()
     assert note == (
         "Huawei HG8145X6-6Te: the gateway locks its login after 3 bad attempts (1 so far); "
-        "router-cli sends your password once and never retries"
+        "router-cli tries each password once and asks again after a rejection only while it "
+        "will not spend the last spare attempt"
     )
     assert fake.gets == ["/"] and not fake.sent and fake.logins == 0
 

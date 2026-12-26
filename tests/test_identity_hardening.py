@@ -353,8 +353,8 @@ def test_a_stored_router_that_is_off_does_not_fail_every_login(
     monkeypatch.setattr(getpass, "getpass", lambda prompt: "secret")
     assert cli.main(["login"]) == 0
     captured = capsys.readouterr()
-    assert "shed-ap: stored login, not on the LAN now; skipped" in captured.err
-    assert "1 stored, 1 not on the LAN." in captured.out
+    assert "skipped: shed-ap: stored login, not on the LAN now; no login was sent" in captured.out
+    assert "summary: 1 stored, 1 not on the LAN." in captured.out
 
 
 def test_the_sharing_question_does_not_break_json_output(

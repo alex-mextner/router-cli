@@ -43,7 +43,8 @@ A session lasts 300 seconds idle; the driver logs in again once when a read is r
   a redirect to another origin is refused, so another host's 401 can never be answered with a real
   login. The router's own http->https redirect of that bodiless GET is followed.
 - **One attempt.** The router blocks an address for a while after repeated failed logins, so a
-  command sends one login request and never retries.
+  driver call sends one login request and never resends it automatically; `router login` asks
+  again interactively after a rejection.
 - **KeeneticOS 5.2+ `ndw4`.** Newer firmware adds a second scheme (SCRAM over SHA3-512 with Argon2id)
   and some builds stop accepting the `ndw2` proof. The Python standard library has no Argon2 and this
   project has no third-party runtime dependency, so only `ndw2` is spoken. A router whose

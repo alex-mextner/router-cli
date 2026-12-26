@@ -413,8 +413,8 @@ class HuaweiHG8xxx(BaseDriver):
         "an HG8145X6",
         "a login ends any other session of that account (a browser on the admin pages is "
         "logged out); router-cli logs out of the session it opened",
-        "the login locks after 3 bad attempts: router-cli tries once and keeps one attempt "
-        "spare (log in once in a browser to reset the counter)",
+        "the login locks after 3 bad attempts: router-cli tries each password once and keeps "
+        "one attempt spare (log in once in a browser to reset the counter)",
         "login: `router login --driver huawei_hg8xxx --host <host> --user <user>` (user "
         "root unless your ISP's firmware says otherwise; the password may be on the label)",
     ]
@@ -521,8 +521,9 @@ class HuaweiHG8xxx(BaseDriver):
         self._check_login_page(page)
         return (
             f"{self.vendor} {page.model or 'ONT'}: the gateway locks its login after "
-            f"{page.attempt_limit} bad attempts ({page.bad_attempts} so far); router-cli sends "
-            "your password once and never retries"
+            f"{page.attempt_limit} bad attempts ({page.bad_attempts} so far); router-cli tries "
+            "each password once and asks again after a rejection only while it will not spend "
+            "the last spare attempt"
         )
 
     def login(self, user: str, password: str) -> None:
@@ -575,8 +576,9 @@ class HuaweiHG8xxx(BaseDriver):
         """The error for a login that set no session cookie, from what the login page says now
         (``before`` is what it said when the login started)."""
         how = (
-            "check the user name and password (the device label, or your ISP's); router-cli "
-            "does not retry"
+            "check the user name and password (the device label, or your ISP's); a typed "
+            "password is asked again without resending the rejected one, while the gateway "
+            "allows another attempt"
         )
         try:
             after = self._login_page()

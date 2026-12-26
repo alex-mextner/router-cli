@@ -134,6 +134,31 @@ def test_the_file_holds_no_address(config_dir: Path) -> None:
     assert found is not None and found.mac == MAC
 
 
+def test_remove_stale_only_drops_entries_for_that_address(config_dir: Path) -> None:
+    data = credentials.load_file()
+    data["stale"] = {
+        "192.168.0.1": {"driver": "ubee_evw32c", "username": "admin", "password": "old"},
+        "http://192.168.0.1:8080/": {
+            "driver": "ubee_evw32c",
+            "username": "admin",
+            "password": "old2",
+        },
+        "192.168.0.2": {"driver": "ubee_evw32c", "username": "admin", "password": "keep"},
+    }
+    data["pending"] = {"192.168.0.1": {"driver": "openwrt", "username": "root", "password": "p"}}
+    data["routers"][MAC] = {"driver": "ubee_evw32c", "username": "admin", "password": "pw"}
+    credentials.save_file(data)
+    assert credentials.host_address("http://192.168.0.1:8080/") == "192.168.0.1"
+    assert credentials.remove_stale("192.168.0.1") == ["file"]
+    after = credentials.load_file()
+    assert after["stale"] == {
+        "192.168.0.2": {"driver": "ubee_evw32c", "username": "admin", "password": "keep"}
+    }
+    assert after["pending"]["192.168.0.1"]["driver"] == "openwrt"
+    assert MAC in after["routers"]
+    assert credentials.remove_stale("192.168.0.9") == []
+
+
 def test_hand_written_v2_file_is_read(config_dir: Path) -> None:
     config_dir.mkdir(mode=0o700)
     path = config_dir / "credentials.json"

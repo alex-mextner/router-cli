@@ -28,9 +28,10 @@ LOGIN (challenge-response, ``ndw2``)
 
 THE LOCKOUT
     Repeated failed logins make the router stop answering that address for a while. One login
-    request is sent per command and never retried; a session lasts 300 s idle, and the driver
-    logs in again ONCE if a read comes back 401 (a refused login is remembered, so no read
-    ever sends a second one). A 200 to the login POST proves nothing: ``login`` then reads
+    request is sent per driver call and never resent automatically; ``router login`` asks again
+    interactively after a rejection. A session lasts 300 s idle, and the driver logs in again
+    ONCE if a read comes back 401 (a refused login is remembered, so no read ever sends a
+    second one). A 200 to the login POST proves nothing: ``login`` then reads
     ``/rci/show/version`` and needs a JSON object, else nothing is stored. Sessions are per
     cookie, not global, so there is no logout to send (``end_session`` stays the base no-op).
 
@@ -661,9 +662,9 @@ class Keenetic(BaseDriver):
     def preflight(self) -> str | None:
         found = self._challenge()
         return (
-            f"{self.vendor} {found.shown}: challenge-response login; router-cli sends one "
-            "login and never retries, because the router blocks an address after repeated "
-            "failures"
+            f"{self.vendor} {found.shown}: challenge-response login; router-cli tries each "
+            "password once and asks again after a rejection, because the router blocks an "
+            "address after repeated failures"
         )
 
     def login(self, user: str, password: str) -> None:

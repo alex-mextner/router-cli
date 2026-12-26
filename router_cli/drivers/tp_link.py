@@ -30,9 +30,10 @@ DETECTION (``probe``, GET-only) wants positive evidence: the SPA's script names
 SESSION: the modern UI keeps ``sysauth`` in a cookie (``HttpTransport.cookies``) and ``stok``
     in the URL; the legacy one keeps its ``Authorization`` cookie in the same jar (scoped to the
     router's host, so a redirect cannot carry it away) and a path token in the URL.
-    ``end_session`` logs out a session this driver opened. A login is sent once (never
-    retried) and counts only once the session reads (modern: ``sysauth`` cookie plus the status
-    page; legacy: ``StatusRpm.htm``); a session that does not is logged out again. A read the
+    ``end_session`` logs out a session this driver opened. Each password gets one login (never
+    resent automatically) and counts only once the session reads (modern: ``sysauth`` cookie
+    plus the status page; legacy: ``StatusRpm.htm``); a session that does not is logged out
+    again. A read the
     router refuses (HTTP 403/401) renews the session once per command, only when that session
     had already answered something, and only after a GET-only look shows the same web UI is
     still at the address; any other refusal is a page this account cannot read, and an optional
@@ -428,7 +429,8 @@ class TpLink(BaseDriver):
         "needs stored credentials (`router login --driver tp_link`): the web UI has no open pages",
         "modern UI (Archer C6/AX): RSA + AES login and signed requests; legacy /userRpm UI: "
         "Authorization cookie + path token; both read-only except static leases on the modern UI",
-        "a login is sent once; the web UI admits one admin, so it may sign out a browser session",
+        "each password gets one login; the web UI admits one admin, so it may sign out a "
+        "browser session",
         "uptime is not reported by these firmwares' status pages",
         "verified against fixtures only; no TP-Link device was available while writing it",
     ]
@@ -470,8 +472,9 @@ class TpLink(BaseDriver):
             else "Authorization-cookie login"
         )
         return (
-            f"{found.model}: {flow}; router-cli sends your password once and never retries. "
-            "The web UI admits one admin at a time: logging in may sign out a browser session."
+            f"{found.model}: {flow}; router-cli tries each password once and asks again after "
+            "a rejection. The web UI admits one admin at a time: logging in may sign out a "
+            "browser session."
         )
 
     # ── session ──────────────────────────────────────────────────────────────
@@ -688,7 +691,7 @@ class TpLink(BaseDriver):
         refusal: _Refused | None = None, what: str = "", why: str = ""
     ) -> NotLoggedInError | LoginLockedError:
         """A login the router refused: a locked one says for how long, a rejected password
-        what the router counted. Nothing is retried."""
+        what the router counted. Nothing is resent automatically."""
         details = refusal.details if refusal is not None else {}
         remain = details.get("remainTime")
         counted = remain not in (None, "", 0, "0")
@@ -703,8 +706,9 @@ class TpLink(BaseDriver):
         return NotLoggedInError(
             what="the TP-Link router rejected the login",
             why=refusal.why if refusal is not None else (f"{what}: {why}" if why else what),
-            how="check the admin password (the web UI has no user name); router-cli does not "
-            "retry, and the router locks its login after repeated bad passwords",
+            how="check the admin password (the web UI has no user name); a typed password is "
+            "asked again without resending the rejected one, and the router locks its login "
+            "after repeated bad passwords",
         )
 
     @staticmethod

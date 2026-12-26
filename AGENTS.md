@@ -57,7 +57,7 @@ fully typed (mypy strict), zero third-party runtime dependencies.
 | `lan/` | LAN discovery without the router: `netinfo` (interfaces, this host's SMBIOS make/model and OS), `sweep` (ICMP + ARP table), `mdns`, `ssdp`, `netbios` |
 | `ha_registry.py` | read-only Home Assistant device registry facts (by MAC, announced device id, host -- also onto a private MAC --, companion-app name; merged across registry devices; areas, firmware) |
 | `commands/discover.py` | `router discover`: one sweep of the LAN into the inventory (the 5-minute timer); mesh placement (IPv6 link-local for a node on a shared address), brand-based attribution on IP conflicts, rescan of devices that came back |
-| `commands/login.py` | `router login`: with no selector every router `routers.candidates` finds (table, `--list`), else the selected / `--host` one; per router a GET-only look first (`_choose_driver`: a driver the user named is checked against the probes, one merely stored is not trusted and the contradiction is printed; `BaseDriver.preflight` refuses a locked / nearly locked / unspeakable login before the password prompt), a router with a stored login skipped and NO login sent to it (`--check` tries it once, `--refresh` / `--password-stdin` replace it), hidden prompt or `--password-stdin` (one router), one login, store (by MAC, with the MACs `info()` reports) only on success, shared Xiaomi password offered, inventory taught |
+| `commands/login.py` | `router login`: with no selector every router `routers.candidates` finds (concise per-router outcomes and summary; `--list` for the table), else the selected / `--host` one; per router a GET-only look first (`_choose_driver`: a driver the user named is checked against the probes, one merely stored is not trusted and the contradiction is printed; `BaseDriver.preflight` refuses a locked / nearly locked / unspeakable login before every password prompt), a router with a stored login skipped and NO login sent to it (`--check` tries it once, `--refresh` / `--password-stdin` replace it), hidden prompt or `--password-stdin` (one router; stdin never re-read), one login per password and a rejected typed password re-prompted for the same router after preflight until the cap/lockout (`MAX_PASSWORD_ATTEMPTS`), store (by MAC, with the MACs `info()` reports) only on success, stale entry at that address removed after success (never displayed), shared Xiaomi password offered, inventory taught |
 | `commands/forget.py` | `router forget <router>`: removes a stored login (or a stale / pending one, by its old address); sends nothing |
 | `commands/uptime.py` | `router uptime`: the router's uptime now (`BaseDriver.uptime_s`, the cheapest read), its boot time, and the boots earlier readings of that host show (`--record` keeps this one) |
 | `commands/doctor.py` | `router doctor`: setup checks; the driver row is `_common.judge_driver` (a driver that is not the one that recognises the host is reported with its fix and never run) and `judge_gateway` (a swapped gateway: its MAC vs the inventory's history of gateway MACs, and the driver that recognises it vs the driver of the last router poll) |
@@ -83,9 +83,11 @@ fully typed (mypy strict), zero third-party runtime dependencies.
   `cli._dispatch` calls `_common.end_sessions()` in a `finally`. A session the driver found
   already open is someone else's and is left alone. `--keep-session` /
   `ROUTER_CLI_KEEP_SESSION=1` opts out.
-- **A login that can lock the device is tried once.** The Huawei ONT locks its web UI after
-  three bad logins and a login ends the other session of that account. The driver reads the
-  login page's counters first, never retries, and refuses to spend the last spare attempt.
+- **A login that can lock the device is tried once per password.** The Huawei ONT locks its web
+  UI after three bad logins and a login ends the other session of that account. The driver reads
+  the login page's counters first, never resends a rejected password automatically, and refuses
+  to spend the last spare attempt; `router login` asks again interactively only while that
+  preflight allows another attempt (`--password-stdin` makes one attempt).
   Credentials are per driver: `credentials.entry_is_for` keeps an entry saved for one driver
   from being tried on another (and an old IP-keyed entry whose address now answers as another
   vendor is `stale` and never used), and `doctor` never
@@ -104,7 +106,8 @@ fully typed (mypy strict), zero third-party runtime dependencies.
   and the error names `--host https://<ip>`. `router login` keeps the https base detection
   ended on and stores it (scheme and port) with the login.
 - **`router login` never asks for a password it will not send.** `BaseDriver.preflight` (GET
-  only) runs before the prompt and refuses what `login` would refuse; a `--driver` /
+  only) runs before every prompt (including a re-prompt after a rejected password) and refuses
+  what `login` would refuse; a `--driver` /
   `ROUTER_CLI_DRIVER` the host does not answer to is a usage error; the entry is written only
   after a login that worked, and the prompt is an error rather than an echo when the terminal
   cannot hide input.

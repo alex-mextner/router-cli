@@ -47,7 +47,8 @@ driver sends the ASUS app's `asusrouter-` User-Agent (the firmware then answers 
 legacy login sent to a router that wants the v2 flow is counted as a bad one, which is why
 the flow comes from the login page. router-cli therefore:
 
-* sends one login and never retries it;
+* sends each password with one login and never resends it automatically (`router login` asks
+  again interactively only while the preflight allows another attempt);
 * refuses, before any password is sent (and before `router login` prompts for one), a login
   page that reports a lock (7, 11), a CAPTCHA (10), another signed-in admin (9), two or more bad
   attempts on record (the CAPTCHA threshold) or the "one more failure locks it" warning, in any

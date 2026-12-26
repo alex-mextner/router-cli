@@ -202,7 +202,7 @@ def test_ndw4_only_with_legacy_headers_gets_no_ndw2_proof() -> None:
 def test_preflight_names_the_realm_and_sends_nothing() -> None:
     d, fake = driver()
     note = d.preflight()
-    assert note is not None and REALM in note and "never retries" in note
+    assert note is not None and REALM in note and "asks again after a rejection" in note
     assert fake.sent == []
 
 

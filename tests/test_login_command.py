@@ -31,11 +31,12 @@ class Prompt:
 
     def __init__(self) -> None:
         self.reply = "secret"
+        self.replies: list[str] = []
         self.asked: list[str] = []
 
     def __call__(self, prompt: str) -> str:
         self.asked.append(prompt)
-        return self.reply
+        return self.replies.pop(0) if self.replies else self.reply
 
 
 @pytest.fixture
@@ -75,7 +76,8 @@ def test_it_looks_at_the_gateway_before_it_asks_for_the_password(
     out, err = capsys.readouterr()
     assert (
         "Huawei HG8145X6-6Te: the gateway locks its login after 3 bad attempts (0 so far); "
-        "router-cli sends your password once and never retries"
+        "router-cli tries each password once and asks again after a rejection only while it "
+        "will not spend the last spare attempt"
     ) in err
     assert prompt.asked == [f"password for root@{HOST} (huawei_hg8xxx): "]
     assert f"{HOST}: host from --host; driver huawei_hg8xxx from --driver" in err
@@ -158,10 +160,28 @@ def test_a_stored_login_is_never_sent_unless_asked(
 ) -> None:
     credentials.store(MAC, "huawei_hg8xxx", "root", "older", name="ont")
     assert cli.main(ARGV) == 0
-    assert "a login is stored; no login was sent" in capsys.readouterr().out
+    assert "login already stored; no login was sent" in capsys.readouterr().out
     assert prompt.asked == []
     assert (lan.logins, lan.token_requests, len(lan.sent)) == (0, 0, 0)  # not a single login
     assert saved() == ("huawei_hg8xxx", "root", "older")
+
+
+def test_a_successful_login_removes_the_stale_entry_at_that_address(
+    lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = credentials.load_file()
+    data["stale"][f"http://{HOST}:8080/"] = {
+        "driver": "ubee_evw32c",
+        "username": "admin",
+        "password": "old-ubee-pw",
+        "reason": "192.168.0.1 answers as a Huawei, not ubee_evw32c",
+    }
+    credentials.save_file(data)
+    assert cli.main(ARGV) == 0
+    out, err = capsys.readouterr()
+    assert credentials.load_file()["stale"] == {}
+    assert "ubee" not in (out + err).lower() and "stale" not in (out + err).lower()
+    assert lan.logins == 1 and saved() == ("huawei_hg8xxx", "root", "secret")
 
 
 def test_check_tries_the_stored_login_once_and_asks_again_when_it_is_rejected(
@@ -222,27 +242,44 @@ def test_a_driver_the_user_named_that_does_not_answer_is_refused(
     assert saved() == OLD_ENTRY
 
 
-def test_a_wrong_password_is_tried_once_and_nothing_is_stored(
+def test_a_wrong_password_is_asked_again_until_the_last_spare_attempt(
     lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
 ) -> None:
     prompt.reply = "wrong"
     assert cli.main(ARGV) == 8
     err = capsys.readouterr().err
-    assert "the Huawei gateway rejected the login" in err and "1 of 3 bad attempts" in err
-    assert "nothing was stored" in err
-    assert lan.logins == 1 and lan.logouts == 0  # once; and it never opened a session
+    assert err.count("the Huawei gateway rejected the login") == 2
+    assert "1 of 3 bad attempts" in err and "2 of 3 bad attempts" in err
+    assert "nearly locked" in err and "nothing was stored" in err
+    assert err.count("asking again") == 1  # only when preflight allows the next prompt
+    assert lan.logins == 2 and lan.logouts == 0 and lan.bad_attempts == 2
+    assert len(prompt.asked) == 2 and prompt.asked[0] == prompt.asked[1]
     assert credentials.entry(MAC) is None
 
 
-def test_the_second_wrong_password_is_the_last_one_it_will_send(
+def test_a_wrong_typed_password_is_asked_again_for_the_same_router(
     lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    prompt.reply = "wrong"
-    assert cli.main(ARGV) == 8  # 1 of 3
-    assert cli.main(ARGV) == 8  # 2 of 3
-    capsys.readouterr()
-    assert cli.main(ARGV) == 8  # refused up front: one more failure would lock the box
+    prompt.replies = ["wrong", "secret"]
+    assert cli.main(ARGV) == 0
+    out, err = capsys.readouterr()
+    assert "the password was not accepted" in err and "asking again" in err
+    assert len(prompt.asked) == 2 and prompt.asked[0] == prompt.asked[1]
+    assert lan.logins == 2 and lan.logouts == 1
+    assert "stored: logged in to 192.168.0.1 as root" in out
+    assert saved() == ("huawei_hg8xxx", "root", "secret")
+
+
+def test_a_wrong_password_leaves_the_lockout_boundary_for_the_next_run(
+    lan: HuaweiFake, prompt: Prompt, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prompt.replies = ["wrong", "wrong"]
+    assert cli.main(ARGV) == 8
     assert "nearly locked" in capsys.readouterr().err
+    assert lan.logins == 2 and lan.bad_attempts == 2 and len(prompt.asked) == 2
+    assert cli.main(ARGV) == 8  # refused up front: one more failure would lock the box
+    err = capsys.readouterr().err
+    assert "nearly locked" in err and "2 of 3 bad attempts" in err
     assert lan.logins == 2 and len(prompt.asked) == 2
 
 
@@ -253,6 +290,19 @@ def test_the_password_comes_from_stdin_when_asked_to(
     lan.password = "piped"
     assert cli.main([*ARGV, "--password-stdin"]) == 0
     assert prompt.asked == [] and saved() == ("huawei_hg8xxx", "root", "piped")
+
+
+def test_a_wrong_stdin_password_is_not_read_or_sent_again(
+    lan: HuaweiFake,
+    prompt: Prompt,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("sys.stdin", io.StringIO("wrong\nsecret\n"))
+    assert cli.main([*ARGV, "--password-stdin"]) == 8
+    err = capsys.readouterr().err
+    assert lan.logins == 1 and lan.bad_attempts == 1 and prompt.asked == []
+    assert "nothing was stored" in err and credentials.entry(MAC) is None
 
 
 def test_an_empty_password_is_not_sent(

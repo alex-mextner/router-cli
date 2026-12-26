@@ -166,7 +166,7 @@ def test_list_check_reports_ok_stored_but_failing_none_and_stale(
     credentials.save_file(data)
     assert cli.main(["login", "--list", "--json"]) == 0
     rows = {r["ip"]: r["login"] for r in json.loads(capsys.readouterr().out)["routers"]}
-    assert rows[GATEWAY] == "stale"
+    assert rows[GATEWAY] == "none"
 
 
 def test_a_stored_router_that_is_not_on_the_lan_is_listed_as_such(
@@ -190,10 +190,15 @@ def test_login_all_with_one_failing_node_stores_only_the_good_ones(
     assert set(stored) == {H_MAC, M1_MAC}  # the Huawei and the first node; not the failed one
     assert stored[H_MAC].password == "secret" and stored[M1_MAC].password == "mesh-pw"
     assert stored[M1_MAC].name == "Xiaomi Synth Mesh One"
-    assert world.m2.logins == 1 and world.m2.token is None  # one attempt, no session left
+    assert world.m2.logins == 3 and world.m2.token is None  # capped attempts, no session left
     assert "rejected the login" in err and "nothing was stored" in err
-    assert "no driver (netprint says:" in err and "router-attic" in err
-    assert "2 stored, 1 skipped (no driver), 1 failed." in out
+    assert out.splitlines()[0].startswith("stored: logged in to 192.168.0.1")  # no table up front
+    assert "no driver" not in err  # the outcome is reported once, on stdout
+    assert "skipped: 192.168.0.30 (router-attic): no driver (netprint says:" in out
+    assert "failed: 192.168.0.21" in out and "router-attic" in out
+    assert "summary: 2 stored, 1 skipped (no driver), 1 failed." in out
+    assert "succeeded: Huawei HG8145X6-6Te (192.168.0.1), Xiaomi Synth Mesh One" in out
+    assert "failed: Synth Mesh Two (192.168.0.21)" in out
     # only the gateway became the default
     assert credentials.default_id() == H_MAC
     # every session opened was closed again
@@ -209,7 +214,7 @@ def test_the_provenance_of_host_and_driver_is_printed(
     assert f"{GATEWAY}: host from the selector; driver huawei_hg8xxx from the GET-only probe" in err
 
 
-def test_a_stale_entry_at_an_address_is_reported_and_not_used(
+def test_a_stale_entry_at_an_address_is_not_used_and_is_removed_after_login(
     world: World, prompts: Prompts, capsys: pytest.CaptureFixture[str]
 ) -> None:
     data = credentials.load_file()
@@ -221,9 +226,12 @@ def test_a_stale_entry_at_an_address_is_reported_and_not_used(
     }
     credentials.save_file(data)
     assert cli.main(["login", "--only", "huawei"]) == 0
-    err = capsys.readouterr().err
-    assert "the ubee_evw32c login saved for this address is stale" in err
-    assert "is not used" in err and f"router forget {GATEWAY}" in err
+    out, err = capsys.readouterr()
+    assert "ubee" not in (out + err).lower()
+    assert "login saved for this address is stale" not in err
+    assert prompts.asked and all("huawei_hg8xxx" in p for p in prompts.asked)
+    assert all("ubee" not in p.lower() for p in prompts.asked)
+    assert GATEWAY not in credentials.load_file()["stale"]
     assert world.huawei.logins == 1  # one login: the typed password, never the old one
     assert credentials.entry(H_MAC).password == "secret"  # type: ignore[union-attr]
 
@@ -233,7 +241,7 @@ def test_a_stored_login_is_skipped_without_sending_anything_unless_refresh(
 ) -> None:
     credentials.store(H_MAC, "huawei_hg8xxx", "root", "secret", name="gw")
     assert cli.main(["login", "--only", GATEWAY]) == 0
-    assert "a login is stored; no login was sent" in capsys.readouterr().out
+    assert "login already stored; no login was sent" in capsys.readouterr().out
     assert prompts.asked == [] and world.huawei.logins == 0
     assert cli.main(["login", "--only", GATEWAY, "--refresh"]) == 0
     assert len(prompts.asked) == 1

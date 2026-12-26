@@ -40,7 +40,7 @@ from the local inventory database — pressing TAB never sends anything to the r
 ## Setting up a new network: commands
 
 In this order, when the router or the mesh behind an address is new. Nothing here writes to a
-router; a login is sent once and never retried.
+router; each password gets one login attempt and is never resent automatically.
 
 ```bash
 router login --list                   # every router found: name, MAC, address, driver, login state (sends no login)
@@ -58,10 +58,13 @@ router watch --for 10m                # probe gateway, internet, DNS, link; summ
 
 `router login` asks for the password at a hidden prompt (`--password-stdin` takes one line of
 stdin). The Huawei password is the web page's one, usually on the ONT's label. The ONT **locks
-its login after 3 bad attempts**: router-cli sends the password once and refuses to spend the
-last spare attempt. A Huawei login **ends every other session of that account**, so a browser
-on its admin pages is logged out. A Xiaomi login is stored per node (by its MAC): the root
-too, and `router login` offers the password you typed for the other nodes.
+its login after 3 bad attempts**: router-cli tries each password once, asks again immediately
+after a rejected typed password only while it will not spend the last spare attempt, and never
+resends the rejected password automatically (`--password-stdin` makes one attempt). A successful
+login removes a stale login left at that address by an earlier device. A Huawei login **ends
+every other session of that account**, so a browser on its admin pages is logged out. A Xiaomi
+login is stored per node (by its MAC): the root too, and `router login` offers the password you
+typed for the other nodes.
 
 Then the timers from `contrib/systemd`: the hourly poll is what records the router's uptime
 for `router uptime`. The units run `~/.local/bin/router`, so deploy this build there first
@@ -501,10 +504,11 @@ inventory, so `router inventory list` shows it.
 **An old IP-keyed file is migrated once.** The first read looks at each address with ARP/ICMP
 and the GET-only driver probes: an entry whose driver still recognises its device is moved to
 that device's MAC; an entry whose address now answers as another vendor (the Ubee that became
-a Huawei ONT) is kept as `stale` with the reason, **never sent to the new box**, reported once,
-and removed with `router forget <old address>`; an address that does not answer is kept as
-`pending` and retried at the next use. Nothing is deleted and no password is lost: the old file
-is copied to `credentials.json.v1.bak` (0600) first.
+a Huawei ONT) is kept as `stale` with the reason, **never sent to the new box**, and is not
+shown as the new router's login; it is removed after a successful login there (or sooner with
+`router forget <old address>`); an address that does not answer is kept as `pending` and retried
+at the next use. Nothing is deleted and no password is lost: the old file is copied to
+`credentials.json.v1.bak` (0600) first.
 
 A login needs a MAC: the one ARP shows for the router's address (Linux's neighbour table). A
 router that shows none (behind another router, through a tunnel, on macOS / Windows, where
@@ -611,8 +615,9 @@ is refused), and, on a Huawei, what the login page says about its own state — 
 nearly locked login, or a login flow router-cli cannot speak, is reported **before** the
 password prompt, so nobody types a password that would not be sent. The password is hidden
 (or one line of stdin with `--password-stdin`, for exactly one router); a terminal that cannot
-hide it is an error. It logs in once, stores the entry only if that worked (a rejected password
-stores nothing and is not retried), and logs out again.
+hide it is an error. It sends each password with one login, stores the entry only if that
+worked (a rejected password is never resent automatically; a wrong typed password is asked for
+again while the driver allows it), and logs out again.
 
 Read-only: nothing here writes (`reserve`, `reboot`, ... answer "unsupported", exit 6). Things to
 know before you run it against a box you depend on:
@@ -621,9 +626,10 @@ know before you run it against a box you depend on:
   browser on the admin pages out. The driver closes the session it opened when the command
   ends; a timer such as `router-inventory-update.timer` therefore logs in and out each run.
 - **The login locks after 3 bad attempts** (`errloginlockNum` on the login page). router-cli
-  tries once and never retries, and refuses to spend the last spare attempt (it says how many
-  bad attempts are on record); a login in a browser resets the counter. A locked login is not
-  even tried.
+  tries each password once and never resends it automatically; after a rejected typed password
+  it checks the counter and asks again only while it will not spend the last spare attempt (it
+  says how many bad attempts are on record). A login in a browser resets the counter. A locked
+  login is not even tried.
 - **User name and password** are the ones of the web UI (often `root` and a password printed
   on the device label, but ISP firmware varies: pass `--user`). They go through getpass, never
   argv.
