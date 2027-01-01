@@ -71,6 +71,7 @@ from ..http import HttpRequest, HttpTransport, Transport
 from ..models import (
     Device,
     Lease,
+    PortForward,
     Reservation,
     RouterInfo,
     Status,
@@ -93,6 +94,9 @@ DEVICE_INFO = "/html/ssmp/deviceinfo/deviceinfo.asp"
 LAN_USERS = "/html/bbsp/common/GetLanUserDevInfo.asp"
 DHCP_STATIC = "/html/bbsp/dhcpstatic/dhcpstatic.asp"
 LAN_CONFIG = "/html/bbsp/dhcpservercfg/dhcp2.asp"
+PORT_MAPPING = "/html/bbsp/portmapping/portmapping.asp"
+PORT_MAPPING_ENHANCED = "/html/bbsp/portmapping/portmappingnew.asp"
+DMZ_PAGE = "/html/bbsp/dmz/dmz.asp"
 WLAN_INFO = "/html/amp/wlaninfo/wlaninfo.asp"
 WLAN_CLIENTS = "/html/amp/wlaninfo/getassociateddeviceinfo.asp"  # POST, a read
 OPTICS = "/html/amp/opticinfo/opticinfo.asp"
@@ -119,6 +123,12 @@ _STRING = re.compile(r""""((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'""")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 _AUTH_REFUSED = re.compile(r"answered HTTP (?:401|403)\b")
 _TOKEN_OK = re.compile(r"[^\s<>]{1,256}")
+_WAN_INSTANCE = (
+    r"InternetGatewayDevice\.WANDevice\.[1-9]\d{0,8}\.WANConnectionDevice\.[1-9]\d{0,8}"
+    r"\.WAN(?:IP|PPP)Connection\.[1-9]\d{0,8}"
+)
+_FORWARD_INSTANCE = rf"{_WAN_INSTANCE}\.PortMapping\.[1-9]\d{{0,8}}"
+_PORT_INSTANCE = rf"({_FORWARD_INSTANCE})\.X_HW_Portlist\.[1-9]\d{{0,8}}"
 
 
 def js_unescape(raw: str) -> str:
@@ -331,6 +341,128 @@ def parse_data_page(page: str, signatures: str = "") -> DataPage:
     return DataPage(rows=rows, declared=declared, unparsed=unparsed)
 
 
+def _setting_layout(what: str) -> RouterError:
+    return _differs(
+        f"cannot read Huawei {what}", "the page did not contain complete, supported records"
+    )
+
+
+def _rule_array(
+    text: str, name: str, constructor: str, fields: tuple[str, ...]
+) -> list[dict[str, str]]:
+    """Read a server-populated array up to its `null` terminator, not the page's UI code."""
+    start = re.search(rf"\bvar\s+{name}\s*=\s*new\s+Array\s*\(\s*", text)
+    if not start:
+        raise _setting_layout(name)
+    end = re.compile(r"null\s*\)\s*;")
+    comma = re.compile(r"\s*,\s*")
+    rows: list[dict[str, str]] = []
+    pos = start.end()
+    while not end.match(text, pos):
+        match = _CALL.match(text, pos)
+        separator = comma.match(text, match.end()) if match else None
+        if not match or not separator or match[1] != constructor:
+            raise _setting_layout(name)
+        values = tuple(js_unescape(a or b).strip() for a, b in _STRING.findall(match[2]))
+        if len(values) != len(fields):
+            raise _setting_layout(name)
+        rows.append(dict(zip(fields, values, strict=True)))
+        pos = separator.end()
+    return rows
+
+
+def _flag(text: str, name: str, value: str) -> bool:
+    return bool(re.search(rf"""\bvar\s+{name}\s*=\s*(['"]){value}\1\s*;""", text))
+
+
+def _plain_rules(text: str, label: str) -> None:
+    if not (_flag(text, "isSupportHybrid", "0") and _flag(text, "isMapFlag", "0")):
+        raise _setting_layout(f"{label} rules")
+
+
+def _enabled(value: str, label: str) -> bool:
+    if value not in ("0", "1"):
+        raise _setting_layout(label)
+    return value == "1"
+
+
+def _rule_domains(rows: list[dict[str, str]], pattern: str, label: str) -> set[str]:
+    domains: set[str] = set()
+    for row in rows:
+        domain = row["domain"]
+        if domain in domains or not re.fullmatch(pattern, domain):
+            raise _setting_layout(label)
+        domains.add(domain)
+    return domains
+
+
+def _main_dhcp(page: DataPage) -> dict[str, Any]:
+    rows = page.find("DHCP main pool", ("dhcpmainst",), (), complete=True)
+    required = {"enable", "startip", "endip", "leasetime", "DNSServers"}
+    if len(rows) != 1 or not required <= rows[0].keys():
+        raise _setting_layout("DHCP main pool")
+    row = rows[0]
+    if len(row) != len(page.declared["dhcpmainst"]):
+        raise _setting_layout("DHCP main pool")
+    enabled = _enabled(row["enable"], "DHCP main pool")
+    start, end = row["startip"], row["endip"]
+    if enabled and (not is_ipv4(start) or not is_ipv4(end)):
+        raise _setting_layout("DHCP main pool")
+    lease = row["leasetime"]
+    return {
+        "enabled": enabled,
+        "pool_start": start or None,
+        "pool_end": end or None,
+        "lease_time": int(lease) if lease.isdecimal() and len(lease) <= 10 else None,
+        "dns": [d for d in re.split(r"[,\s]+", row["DNSServers"]) if d],
+        "domain": None,
+    }
+
+
+def _port_range(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"([0-9]{1,5})(?::([0-9]{1,5}))?", value)
+    if match:
+        start, stop = int(match[1]), int(match[2] or match[1])
+        if 1 <= start <= stop <= 65535:
+            return start, stop
+    raise _setting_layout("port ranges")
+
+
+def _port_forward(index: int, rule: dict[str, str], ports: dict[str, str]) -> PortForward:
+    host = rule["InClient"]
+    address = rule["ExternalIP"]
+    protocol = ports["Protocol"].lower()
+    if protocol == "tcp/udp":
+        protocol = "both"
+    if (
+        not is_ipv4(host)
+        or (address and not is_ipv4(address))
+        or protocol not in {"tcp", "udp", "both"}
+    ):
+        raise _setting_layout("port forwarding")
+    source_ip, source_ip_end = rule["RemoteHost"], rule["RemoteHostRange"]
+    if (source_ip and not is_ipv4(source_ip)) or (
+        source_ip_end and (not source_ip or not is_ipv4(source_ip_end))
+    ):
+        raise _setting_layout("port forwarding source addresses")
+    source_ports = ports["ExternalSrcPort"]
+    source_start, source_end = _port_range(source_ports) if source_ports else (None, None)
+    return PortForward(
+        index,
+        host,
+        *_port_range(ports["InternalPort"]),
+        address or None,
+        *_port_range(ports["ExternalPort"]),
+        protocol,
+        rule["Description"],
+        _enabled(rule["ProtMapEnabled"], "port forwarding"),
+        source_ip=source_ip or None,
+        source_ip_end=source_ip_end or None,
+        source_port_start=source_start,
+        source_port_end=source_end,
+    )
+
+
 def pick(rows: list[dict[str, str]], *keys: str) -> str:
     """The first non-empty value of any of ``keys`` (case-insensitive) over ``rows``."""
     wanted = [k.lower() for k in keys]
@@ -397,6 +529,7 @@ class HuaweiHG8xxx(BaseDriver):
             Capability.DEVICES,
             Capability.LEASES,
             Capability.RESERVATIONS,
+            Capability.PORT_FORWARD,
             Capability.SETTINGS,
             Capability.LOGIN,
         }
@@ -405,15 +538,14 @@ class HuaweiHG8xxx(BaseDriver):
         "wan": "WAN connections: status, address, gateway, DNS (read-only)",
         "lan": "the gateway's own LAN address (read-only)",
         "dhcp": "the LAN DHCP server: on/off, pool, lease time, DNS (read-only)",
+        "dmz": "configured IPv4 DMZ entries (read-only)",
         "wifi-2g": "2.4 GHz radio: networks, channel, standard (read-only)",
         "wifi-5g": "5 GHz radio: networks, channel, standard (read-only)",
         "optical": "GPON optics: link, receive/transmit power, temperature (read-only)",
     }
     notes: ClassVar[list[str]] = [
-        "read-only: status, WAN, LAN/DHCP, Wi-Fi radios, connected devices, optics",
-        "detection and the login request come from the live login page; the login's answer "
-        "and the pages behind it follow the documented HG8145 layout and are NOT verified on "
-        "an HG8145X6",
+        "read-only: status, WAN, LAN/DHCP, Wi-Fi, devices, optics, IPv4 forwards and DMZ",
+        "settings pages vary by firmware and account; a hidden page is not an empty list",
         "a login ends any other session of that account (a browser on the admin pages is "
         "logged out); router-cli logs out of the session it opened",
         "the login locks after 3 bad attempts: router-cli tries once and keeps one attempt "
@@ -839,6 +971,7 @@ class HuaweiHG8xxx(BaseDriver):
                 "dns": "DNS servers handed to clients",
                 "domain": "LAN domain name",
             },
+            "dmz": {"entries": "DMZ rules: number, host address, enabled"},
             "optical": {
                 "link": "optical link status",
                 "rx_dbm": "received optical power (dBm)",
@@ -867,6 +1000,7 @@ class HuaweiHG8xxx(BaseDriver):
             "wan": self._wan,
             "lan": self._lan,
             "dhcp": self._dhcp,
+            "dmz": self._dmz,
             "wifi-2g": lambda: self._radio("2.4GHz"),
             "wifi-5g": lambda: self._radio("5GHz"),
             "optical": self._optical,
@@ -928,6 +1062,8 @@ class HuaweiHG8xxx(BaseDriver):
 
     def _dhcp(self) -> dict[str, Any]:
         page = parse_data_page(self._read(LAN_CONFIG))
+        if "dhcpmainst" in page.declared:
+            return _main_dhcp(page)
         rows = [row for rows in page.rows.values() for row in rows]
         pool = pick(rows, "MinAddress")
         if not pool and not pick(rows, "DHCPServerEnable"):
@@ -945,6 +1081,76 @@ class HuaweiHG8xxx(BaseDriver):
             "dns": [d for d in re.split(r"[,\s]+", pick(rows, "DNSServers")) if d],
             "domain": pick(rows, "DomainName") or None,
         }
+
+    def _forward_records(self) -> tuple[list[dict[str, str]], dict[str, list[dict[str, str]]]]:
+        switch = self._read(PORT_MAPPING)
+        if not (_flag(switch, "PORTMAPPING_ENHANCED", "1") and _flag(switch, "tedataGuide", "0")):
+            raise _setting_layout("port forwarding menu")
+        text = self._read(PORT_MAPPING_ENHANCED)
+        _plain_rules(text, "port forwarding")
+        rule_fields = (
+            "domain",
+            "ProtMapEnabled",
+            "RemoteHost",
+            "RemoteHostRange",
+            "OperateRule",
+            "InClient",
+            "Description",
+            "ExternalIP",
+        )
+        port_fields = (
+            "domain",
+            "Protocol",
+            "InternalPort",
+            "ExternalPort",
+            "ExternalSrcPort",
+            "flag",
+        )
+        rules = _rule_array(text, "WanIPPortMapping", "stPortMap", rule_fields)
+        rules += _rule_array(text, "WanPPPPortMapping", "stPortMap", rule_fields)
+        domains = _rule_domains(rules, _FORWARD_INSTANCE, "port forwarding")
+        ports = _rule_array(text, "WanIPPortMappingPortList", "stPortMappingPortList", port_fields)
+        ports += _rule_array(
+            text, "WanPPPPortMappingPortList", "stPortMappingPortList", port_fields
+        )
+        _rule_domains(ports, _PORT_INSTANCE, "port forwarding port list")
+        by_rule: dict[str, list[dict[str, str]]] = {domain: [] for domain in domains}
+        for port in ports:
+            owner = port["domain"].rsplit(".X_HW_Portlist.", 1)[0]
+            if owner not in by_rule:
+                raise _setting_layout("port forwarding port list")
+            by_rule[owner].append(port)
+        if any(not group for group in by_rule.values()):
+            raise _setting_layout("port forwarding port list")
+        return rules, by_rule
+
+    def port_forwards(self) -> list[PortForward]:
+        rules, ports = self._forward_records()
+        return [
+            _port_forward(index, rule, port)
+            for index, rule in enumerate(rules)
+            for port in ports[rule["domain"]]
+        ]
+
+    def _dmz_records(self) -> list[dict[str, str]]:
+        text = self._read(DMZ_PAGE)
+        _plain_rules(text, "DMZ")
+        fields = ("domain", "DMZEnable", "DMZHostIPAddress", "flag")
+        rows = _rule_array(text, "IpDmzInfo", "stDMZInfo", fields)
+        rows += _rule_array(text, "PppDmzInfo", "stDMZInfo", fields)
+        _rule_domains(rows, rf"{_WAN_INSTANCE}\.X_HW_DMZ", "DMZ")
+        return rows
+
+    def _dmz(self) -> dict[str, Any]:
+        entries = []
+        for index, row in enumerate(self._dmz_records()):
+            host = row["DMZHostIPAddress"]
+            if not is_ipv4(host):
+                raise _setting_layout("DMZ host")
+            entries.append(
+                {"index": index, "host": host, "enabled": _enabled(row["DMZEnable"], "DMZ")}
+            )
+        return {"entries": entries}
 
     def _radio(self, band: str) -> dict[str, Any]:
         page = parse_data_page(self._read(WLAN_INFO))

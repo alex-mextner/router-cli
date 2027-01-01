@@ -203,6 +203,10 @@ class PortForward:
     protocol: str
     description: str = ""
     enabled: bool = True
+    source_ip: str | None = None
+    source_ip_end: str | None = None
+    source_port_start: int | None = None
+    source_port_end: int | None = None
 
 
 def to_json(value: Any) -> Any:

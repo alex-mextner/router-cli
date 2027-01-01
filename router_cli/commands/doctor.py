@@ -21,12 +21,14 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from ipaddress import ip_address
 from typing import Any
+from urllib.parse import urlsplit
 
-from .. import credentials, drivers, icons, oui
+from .. import credentials, drivers, icons, oui, scan
 from .._errors import EXIT_NETWORK, EXIT_OK, EXIT_PERMISSION, EXIT_ROUTER, RouterCliError
 from ..config import default_gateway
-from ..http import HttpTransport
+from ..http import HttpTransport, is_lan_host
 from ..inventory import GatewayChange, GatewaySighting, Inventory, to_epoch
 from ..lan import sweep
 from . import _common as C
@@ -43,8 +45,9 @@ def _mark(ok: bool | None) -> str:
 
 
 EPILOG = """\
-every router check is a GET; nothing is written, and a login happens only when credentials
-are stored for the driver that recognised the host.
+no router settings are changed; a login happens only when usable credentials are stored.
+For a recognised Huawei router at a local IP, doctor attempts one TCP connection to port 23.
+It sends no Telnet data or credentials.
 
 findings (a mark per check, `fix:` says what to run):
   ✓ fine   ✗ broken   · worth knowing (an unset thing, a swapped gateway)
@@ -338,6 +341,31 @@ def _session_checks(
     return EXIT_OK
 
 
+def _lan_telnet(check: Check, base: str, timeout: float) -> None:
+    host = urlsplit(base).hostname or ""
+    if not is_lan_host(host):
+        return
+    try:
+        ip_address(host)
+    except ValueError:
+        return  # Do not resolve names for a check whose destination must stay on the LAN.
+    if scan.port_open(host, 23, min(timeout, 1.0)):
+        check(
+            "router",
+            "LAN Telnet",
+            None,
+            "Telnet answers on the local network (TCP port 23)",
+            "disable LAN Telnet in the router web UI if offered; the provider may hide this switch",
+        )
+    else:
+        check(
+            "router",
+            "LAN Telnet",
+            None,
+            "TCP port 23 did not answer; this does not prove Telnet is off",
+        )
+
+
 def _router_checks(args: argparse.Namespace, check: Check) -> int:
     probed = _probe_host(args, check)
     if isinstance(probed, int):
@@ -346,4 +374,6 @@ def _router_checks(args: argparse.Namespace, check: Check) -> int:
     name = _driver_checks(args, check, base, found)
     if isinstance(name, int):
         return name
+    if found and name == found[0] == "huawei_hg8xxx":
+        _lan_telnet(check, base, args.timeout)
     return _session_checks(args, check, base, name, found)

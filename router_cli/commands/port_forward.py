@@ -15,7 +15,9 @@ examples:
   router port-forward list
   router port-forward add 8443 192.168.0.25 443 --proto tcp --description web --dry-run
   router port-forward rm 0 --yes
-  router port-forward clear --yes"""
+  router port-forward clear --yes
+
+On Huawei, `list` is read-only. Multiple port ranges can share a rule number."""
 
 VERBS = ("list", "add", "rm", "clear")
 
@@ -35,6 +37,48 @@ def _range(text: str) -> tuple[int, int]:
 
 def _fmt(start: int, end: int) -> str:
     return str(start) if start == end else f"{start}-{end}"
+
+
+def _source(rule: PortForward) -> str:
+    if rule.source_ip is None and rule.source_port_start is None:
+        return "-"
+    address = rule.source_ip or "*"
+    if rule.source_ip_end:
+        address += f"-{rule.source_ip_end}"
+    if rule.source_port_start is not None and rule.source_port_end is not None:
+        address += f":{_fmt(rule.source_port_start, rule.source_port_end)}"
+    return address
+
+
+def _list(rules: list[PortForward], as_json: bool) -> int:
+    if as_json:
+        C.emit_json(rules)
+        return 0
+    if not rules:
+        print("(no port forwarding rules)")
+        return 0
+    filtered = any(rule.source_ip or rule.source_port_start is not None for rule in rules)
+    cols = ["#", "external", "to", "proto", "enabled", "description"]
+    if filtered:
+        cols.append("source")
+    rows = []
+    for rule in rules:
+        external = _fmt(rule.external_start, rule.external_end)
+        if rule.external_ip:
+            external = f"{rule.external_ip}:{external}"
+        cells = [
+            rule.index,
+            external,
+            f"{rule.local_ip}:{_fmt(rule.local_start, rule.local_end)}",
+            rule.protocol,
+            "yes" if rule.enabled else "no",
+            rule.description,
+        ]
+        if filtered:
+            cells.append(_source(rule))
+        rows.append(cells)
+    print(C.table(cols, rows))
+    return 0
 
 
 def run(argv: list[str]) -> int:
@@ -65,30 +109,7 @@ def run(argv: list[str]) -> int:
     driver = C.open_driver(args)
     driver.require(Capability.PORT_FORWARD, "port forwarding")
     if args.verb == "list":
-        rules = driver.port_forwards()
-        if args.json:
-            C.emit_json(rules)
-            return 0
-        if not rules:
-            print("(no port forwarding rules)")
-            return 0
-        rows = []
-        for r in rules:
-            external = _fmt(r.external_start, r.external_end)
-            if r.external_ip:
-                external = f"{r.external_ip}:{external}"
-            rows.append(
-                [
-                    r.index,
-                    external,
-                    f"{r.local_ip}:{_fmt(r.local_start, r.local_end)}",
-                    r.protocol,
-                    "yes" if r.enabled else "no",
-                    r.description,
-                ]
-            )
-        print(C.table(["#", "external", "to", "proto", "enabled", "description"], rows))
-        return 0
+        return _list(driver.port_forwards(), args.json)
     if args.verb == "add":
         driver.require(Capability.PORT_FORWARD_ADD, "adding port forwards")
         ext = _range(args.external)

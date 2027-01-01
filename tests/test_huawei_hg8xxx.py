@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -705,7 +706,9 @@ def cli_gateway(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> HuaweiFake:
     monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("ROUTER_CLI_DB", str(tmp_path / "inv.sqlite3"))
 
-    def open_driver(args: Any) -> HuaweiHG8xxx:
+    def open_driver(args: Any, *, observed: tuple[str, str] | None = None) -> HuaweiHG8xxx:
+        if observed is not None:
+            assert observed[0] == "huawei_hg8xxx"
         driver = HuaweiHG8xxx(fake, creds("root", "secret"))
         _common.track(driver, args)
         return driver
@@ -742,6 +745,182 @@ def test_read_commands_and_refused_writes(
         assert cli.main(argv) == 6, argv  # unsupported by this router
     capsys.readouterr()
     assert not [r for r in cli_gateway.sent if r.kind == "write"]
+
+
+FORWARD_ENTRY = "/html/bbsp/portmapping/portmapping.asp"
+FORWARD_RULES = "/html/bbsp/portmapping/portmappingnew.asp"
+DMZ_PAGE = "/html/bbsp/dmz/dmz.asp"
+RULE = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1.PortMapping.4"
+WAN = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1"
+
+
+def _forward_page(*, rule: str = "", port: str = "", empty_ppp: str = "null") -> str:
+    return f"""<script>
+    function stPortMap(domain, ProtMapEnabled, RemoteHost, RemoteHostRange,
+                       OperateRule, InClient, Description, ExternalIP) {{}}
+    function stPortMappingPortList(domain, Protocol, InternalPort, ExternalPort,
+                                   ExternalSrcPort, flag) {{}}
+    var isSupportHybrid = '0';
+    var isMapFlag = '0';
+    var WanIPPortMapping = new Array({rule}null);
+    var WanPPPPortMapping = new Array({empty_ppp});
+    var WanIPPortMappingPortList = new Array({port}null);
+    var WanPPPPortMappingPortList = new Array(null);
+    var blank = new stPortMap("", "", "", "", "", "", "", "");
+    </script>"""
+
+
+def _dmz_page(rule: str = "") -> str:
+    return f"""<script>
+    function stDMZInfo(domain, DMZEnable, DMZHostIPAddress, flag) {{}}
+    var isSupportHybrid = '0';
+    var isMapFlag = '0';
+    var IpDmzInfo = new Array({rule}null);
+    var PppDmzInfo = new Array(null);
+    </script>"""
+
+
+def _enhanced_forward_entry() -> str:
+    return """<script>
+    var PORTMAPPING_ENHANCED = '1';
+    var tedataGuide = '0';
+    window.location.replace("portmappingnew.asp");
+    </script>"""
+
+
+def test_read_dhcp_from_main_pool_not_a_conditional_pool(
+    cli_gateway: HuaweiFake, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_gateway.overrides[H.LAN_CONFIG] = """<script>
+        function dhcpcnst(domain, dhcpStart, dhcpEnd, LeaseTime, Enable) {}
+        function dhcpmainst(domain, enable, startip, endip, leasetime, l2relayenable,
+                            HGWstartip, HGWendip, STBstartip, STBendip, Camerastartip,
+                            Cameraendip, Computerstartip, Computerendip, Phonestartip,
+                            Phoneendip, MainDNS, X_HW_Option125Enable, DNSServers, OptionEnable) {}
+        var conditional = new Array(new dhcpcnst("example.ConditionalServingPool.7",
+            "192.0.2.80", "192.0.2.99", "900", "1"), null);
+        var main = new Array(new dhcpmainst(
+            "InternetGatewayDevice.LANDevice.1.LANHostConfigManagement",
+            "0", "192.0.2.20", "192.0.2.59", "7200", "0", "", "", "", "", "", "",
+            "", "", "", "", "", "0", "192.0.2.53,192.0.2.54", "0"), null);
+    </script>"""
+    assert cli.main(["settings", "show", "dhcp", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "enabled": False,
+        "pool_start": "192.0.2.20",
+        "pool_end": "192.0.2.59",
+        "lease_time": 7200,
+        "dns": ["192.0.2.53", "192.0.2.54"],
+        "domain": None,
+    }
+    content = cli_gateway.overrides[H.LAN_CONFIG]
+    assert isinstance(content, str)
+    cli_gateway.overrides[H.LAN_CONFIG] = content.replace(
+        '"0", "192.0.2.20", "192.0.2.59", "7200", "0", "", "", "", "", "", "",\n'
+        '            "", "", "", "", "", "0", "192.0.2.53,192.0.2.54", "0"',
+        '"1"',
+    )
+    assert cli.main(["settings", "show", "dhcp", "--json"]) == 10
+    assert "DHCP main pool" in capsys.readouterr().err
+
+
+def test_list_rules_uses_firmware_arrays_and_associates_port_rows(
+    cli_gateway: HuaweiFake, capsys: pytest.CaptureFixture[str]
+) -> None:
+    forwarding = '"1", "198.51.100.24", "198.51.100.31", "", "192.0.2.42", "Documentation", ""'
+    cli_gateway.overrides.update(
+        {
+            FORWARD_ENTRY: _enhanced_forward_entry(),
+            FORWARD_RULES: _forward_page(
+                rule=f'new stPortMap("{RULE}", {forwarding}), ',
+                port=(
+                    f'new stPortMappingPortList("{RULE}.X_HW_Portlist.2", '
+                    '"TCP", "443", "8443:8445", "50000:50100", "0"), '
+                ),
+            ),
+            DMZ_PAGE: _dmz_page(f'new stDMZInfo("{WAN}.X_HW_DMZ", "0", "192.0.2.44", "0"), '),
+        }
+    )
+    assert cli.main(["port-forward", "list", "--json"]) == 0
+    rules = json.loads(capsys.readouterr().out)
+    assert len(rules) == 1
+    assert (
+        rules[0]["index"],
+        rules[0]["local_ip"],
+        rules[0]["protocol"],
+        rules[0]["local_start"],
+        rules[0]["external_start"],
+        rules[0]["external_end"],
+    ) == (0, "192.0.2.42", "tcp", 443, 8443, 8445)
+    assert rules[0]["source_ip"] == "198.51.100.24"
+    assert rules[0]["source_ip_end"] == "198.51.100.31"
+    assert (rules[0]["source_port_start"], rules[0]["source_port_end"]) == (50000, 50100)
+    assert cli.main(["port-forward", "list"]) == 0
+    rendered = capsys.readouterr().out
+    assert "198.51.100.24-198.51.100.31:50000-50100" in rendered
+    assert cli.main(["dmz", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "entries": [
+            {"index": 0, "host": "192.0.2.44", "enabled": False},
+        ]
+    }
+    assert cli_gateway.logins == cli_gateway.logouts == 3
+    assert not any(request.kind == "write" for request in cli_gateway.sent)
+
+
+def test_empty_rule_arrays_are_valid_but_partially_unreadable_arrays_are_not(
+    cli_gateway: HuaweiFake, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli_gateway.overrides.update(
+        {
+            FORWARD_ENTRY: _enhanced_forward_entry(),
+            FORWARD_RULES: _forward_page(),
+            DMZ_PAGE: _dmz_page(),
+        }
+    )
+    assert cli.main(["port-forward", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert cli.main(["dmz", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"entries": []}
+    cli_gateway.overrides[FORWARD_RULES] = _forward_page(empty_ppp="unknownRows()")
+    assert cli.main(["port-forward", "list", "--json"]) == 10
+    assert "cannot read" in capsys.readouterr().err
+    cli_gateway.overrides[DMZ_PAGE] = _dmz_page().replace(
+        "var IpDmzInfo = new Array(null);", "var IpDmzInfo = new Array(null).concat(loadRows());"
+    )
+    assert cli.main(["dmz", "--json"]) == 10
+    assert "cannot read" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host", ["10.20.30.1", "router.example"])
+def test_doctor_checks_lan_telnet_with_only_one_tcp_connect(
+    cli_gateway: HuaweiFake,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+) -> None:
+    from router_cli import scan
+    from router_cli.commands import doctor
+
+    connects: list[tuple[str, int]] = []
+
+    def connect(address: tuple[str, int], *, timeout: float) -> Any:
+        assert 0 < timeout <= 1
+        connects.append(address)
+        return nullcontext(object())
+
+    monkeypatch.setattr(scan.socket, "create_connection", connect)
+    monkeypatch.setattr(drivers, "detect", lambda _: ("huawei_hg8xxx", "Example ONT"))
+    monkeypatch.setattr(doctor, "gateway_state", lambda _: None)
+    assert cli.main(["doctor", "--host", host, "--json"]) == 0
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    telnet = [c for c in checks if c["check"] == "LAN Telnet"]
+    if host == "router.example":
+        assert telnet == [] and connects == []
+    else:
+        assert connects == [(host, 23)]
+        assert telnet[0]["ok"] is None and "answers" in telnet[0]["detail"]
+        assert "provider" in telnet[0]["fix"]
 
 
 def test_inventory_update_polls_a_huawei_gateway(

@@ -43,6 +43,18 @@ from the local inventory database — pressing TAB never sends anything to the r
 Use `router detect --host 192.0.2.1` to identify a Huawei gateway, then run
 `router login --driver huawei_hg8xxx --host 192.0.2.1 --user root` with its actual
 address. Use the password for that device and account; it is prompted for and is not shown.
+
+`router settings show dhcp` reads the main LAN DHCP pool. `router port-forward list`
+and `router dmz list` read the configured IPv4 rules on supported Huawei firmware. A
+hidden or unreadable page is an error, not an empty list. One port forwarding rule can
+show several port ranges under the same rule number. These Huawei commands do not
+change settings.
+
+For a detected Huawei router at a local IP address, `router doctor` tries one TCP
+connection to port 23, without reading the prompt or signing in to Telnet. An open port
+means Telnet is reachable on the LAN; an unanswered connection does not prove it is
+disabled. The provider may hide the setting from the signed-in account.
+
 If the router at an address was replaced, `router doctor` identifies the driver mismatch
 before using the saved password. A restricted provider account may hide some pages.
 If no router family can be detected, saved credentials are used only when you explicitly
@@ -152,7 +164,7 @@ router wifi set --band 2g security=wpa-personal psk=... --dry-run --yes
 | `port-forward` | `list`, `add <ext> <ip> [<int>]`, `rm <n>`, `clear` |
 | `filter ip/port/mac` | IP-range, port and MAC filters |
 | `firewall` | firewall level, fragment / port-scan / flood protection |
-| `dmz` | DMZ host (`set host=192.168.0.50` / `host=off`) |
+| `dmz` | `list` or `show`; on Ubee, `set host=192.168.0.50` or `host=off` |
 | `options` | UPnP, multicast, IPSec/PPTP passthrough, WAN ping blocking |
 | `parental` | parental control; lists via `router lists` |
 | `vpn` | IPSec endpoint, tunnels |
@@ -372,7 +384,7 @@ OpenWrt a JSON-RPC one.
 | --- | --- | --- |
 | Ubee EVW32C-0N / EVW32C-0S (cable gateway, Broadcom firmware) | `ubee_evw32c` (alias `ubee`) | every page mapped; reads verified live; writes built from live forms, verified against captures |
 | OpenWrt with LuCI (rpcd `/ubus` JSON-RPC) | `openwrt` | status, devices, leases, reservations, port forwards, uci areas; verified against fixtures only |
-| Huawei HG8145 / HG8245 GPON gateways | `huawei_hg8xxx` (alias `huawei`) | read-only: status, fiber link, Wi-Fi and LAN information, devices, leases, uptime |
+| Huawei HG8145 / HG8245 GPON gateways | `huawei_hg8xxx` (alias `huawei`) | read-only: status, fiber link, Wi-Fi and LAN settings, devices, leases, uptime, IPv4 port forwards and DMZ |
 | Xiaomi / Redmi routers and mesh systems (LuCI JSON API; access-point mode too) | `miwifi` (alias `xiaomi`) | read-only: Wi-Fi clients, mesh node, band, signal, connected time, per-client traffic; verified on a 2-node Mesh System AX3000 NE (firmware 1.0.148) |
 
 `router drivers` prints the full capability matrix; `router detect` identifies a host without

@@ -27,6 +27,7 @@ PAGES = {
     "/html/bbsp/common/GetLanUserDevInfo.asp": "GetLanUserDevInfo.asp",
     "/html/bbsp/dhcpstatic/dhcpstatic.asp": "dhcpstatic.asp",
     "/html/bbsp/dhcpservercfg/dhcp2.asp": "dhcp2.asp",
+    "/html/bbsp/dmz/dmz.asp": "dmz-empty.asp",
     "/html/amp/wlaninfo/wlaninfo.asp": "wlaninfo.asp",
     "/html/amp/wlaninfo/getassociateddeviceinfo.asp": "getassociateddeviceinfo.asp",
     "/html/amp/opticinfo/opticinfo.asp": "opticinfo.asp",
