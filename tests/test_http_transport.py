@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.client
 import http.server
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from http.cookiejar import CookieJar
@@ -50,7 +51,7 @@ class RedirectHandler(Handler):
         state["requested"].append(self.path)
         if self.path in ("/start", "/goform/login") or self.path == state.get("redirect_from"):
             self.send_response(state.get("code", 302))
-            self.send_header("Location", state["location"])
+            self.send_header("Location", urllib.parse.quote(state["location"], safe=":/%?&=#"))
             self.end_headers()
         elif self.path == "/denied":
             self.send_error(403)
@@ -212,7 +213,7 @@ def test_anonymous_probe_upgrades_before_the_first_post(monkeypatch: pytest.Monk
                 self.reply("ready")
             else:
                 self.send_response(301)
-                self.send_header("Location", "https://" + self.headers["Host"] + self.path)
+                self.send_header("Location", f"https://127.0.0.1:{self.server.server_address[1]}/")
                 self.end_headers()
 
         def do_POST(self) -> None:
@@ -241,7 +242,7 @@ def test_https_upgrade_preserves_the_original_read_path(monkeypatch: pytest.Monk
                 self.reply(self.path)
             else:
                 self.send_response(301)
-                self.send_header("Location", "https://" + self.headers["Host"] + "/")
+                self.send_header("Location", f"https://127.0.0.1:{self.server.server_address[1]}/")
                 self.end_headers()
 
     class LoopbackHTTPS(urllib.request.HTTPSHandler):
