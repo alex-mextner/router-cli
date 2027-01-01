@@ -47,8 +47,23 @@ address. Use the password for that device and account; it is prompted for and is
 `router settings show dhcp` reads the main LAN DHCP pool. `router port-forward list`
 and `router dmz list` read the configured IPv4 rules on supported Huawei firmware. A
 hidden or unreadable page is an error, not an empty list. One port forwarding rule can
-show several port ranges under the same rule number. These Huawei commands do not
-change settings.
+show several port ranges under the same rule number.
+
+On supported firmware, you can preview an UPnP change with
+`router options set upnp=off --dry-run` (or `upnp=on`), remove a single port forwarding
+rule with `router port-forward rm <number> --dry-run`, or remove a single DMZ entry with
+`router dmz set remove=<number> --dry-run`. Use the number from the corresponding list.
+After checking the request, run it without `--dry-run` and add `--yes`. For rule
+removal, check the displayed destination, WAN, external IP and ports, and pass the printed
+`--expect-rule` value. This refuses a rule that changed before confirmation. The router
+does not support a conditional delete: another administrator could edit the rules in
+the interval between that check and the deletion. Run deletions only when no one else
+is editing the rules. Read-back reports whether the resulting setting or rule list
+matches what was requested; it cannot undo a concurrent change. Reading the settings
+for a preview can sign a web browser using the same router account out.
+These requests were tested with synthetic pages, not sent to a live router. The
+supported account does not offer controls for LAN Telnet or SSH, remote management,
+WPS changes, firewall level changes, or attack protection.
 
 For a detected Huawei router at a local IP address, `router doctor` tries one TCP
 connection to port 23, without reading the prompt or signing in to Telnet. An open port
@@ -80,7 +95,7 @@ never from a remembered field list — and `--dry-run` prints the exact request:
 
 ```
 $ router reserve 02:00:00:00:00:01 192.168.0.250 --dry-run
-DRY RUN - nothing was sent.
+DRY RUN - no settings change was sent.
 plan: reserve 192.168.0.250 for 02:00:00:00:00:01 in static lease slot 8
   note: the page submits all eight slots at once; untouched slots are resent as-is
 
@@ -384,7 +399,7 @@ OpenWrt a JSON-RPC one.
 | --- | --- | --- |
 | Ubee EVW32C-0N / EVW32C-0S (cable gateway, Broadcom firmware) | `ubee_evw32c` (alias `ubee`) | every page mapped; reads verified live; writes built from live forms, verified against captures |
 | OpenWrt with LuCI (rpcd `/ubus` JSON-RPC) | `openwrt` | status, devices, leases, reservations, port forwards, uci areas; verified against fixtures only |
-| Huawei HG8145 / HG8245 GPON gateways | `huawei_hg8xxx` (alias `huawei`) | read-only: status, fiber link, Wi-Fi and LAN settings, devices, leases, uptime, IPv4 port forwards and DMZ |
+| Huawei HG8145 / HG8245 GPON gateways | `huawei_hg8xxx` (alias `huawei`) | reads: status, fiber link, Wi-Fi and LAN settings, devices, leases, uptime, IPv4 port forwards and DMZ; changes on supported firmware: UPnP, individual port forward and DMZ removal |
 | Xiaomi / Redmi routers and mesh systems (LuCI JSON API; access-point mode too) | `miwifi` (alias `xiaomi`) | read-only: Wi-Fi clients, mesh node, band, signal, connected time, per-client traffic; verified on a 2-node Mesh System AX3000 NE (firmware 1.0.148) |
 
 `router drivers` prints the full capability matrix; `router detect` identifies a host without

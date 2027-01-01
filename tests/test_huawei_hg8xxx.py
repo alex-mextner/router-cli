@@ -618,7 +618,7 @@ def test_areas() -> None:
     five = driver.read_area("wifi-5g")
     assert (five["ssid"], five["channel"], five["auto_channel"]) == ("Synthetic-Net-5G", 36, False)
     assert driver.read_area("optical")["rx_dbm"] == -21.48
-    for area in driver.areas:
+    for area in ("wan", "lan", "dhcp", "wifi-2g", "wifi-5g", "optical"):
         specs = driver.area_keys(area)
         assert specs and not any(s.writable for s in specs), area
         assert set(driver.read_area(area)) >= {s.key for s in specs if s.key != "connections"}

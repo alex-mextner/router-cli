@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, ClassVar, Protocol
 
-from .._errors import unsupported
+from .._errors import UnsupportedError, unsupported
 from ..http import HttpRequest, Transport
 from ..models import Device, Lease, PortForward, Reservation, RouterInfo, Status
 
@@ -84,6 +84,9 @@ class WritePlan:
     destructive: bool = False
     notes: list[str] = field(default_factory=list)
     verified: bool = True  # False: the request shape is inferred, not seen in a capture
+    readback: Callable[[], object] | None = None
+    expect_rule: str | None = None
+    target: dict[str, object] | None = None
 
     @property
     def requests(self) -> list[HttpRequest]:
@@ -130,6 +133,18 @@ class BaseDriver:
     vendor: ClassVar[str] = ""
     capabilities: ClassVar[frozenset[Capability]] = frozenset()
     areas: ClassVar[dict[str, str]] = {}
+    unavailable_areas: ClassVar[frozenset[str]] = frozenset()
+
+    def require_area(self, area: str) -> None:
+        if area in self.unavailable_areas:
+            raise UnsupportedError(
+                what=f"the {area} controls are not offered to this account",
+                why="this firmware or account does not expose a supported way to change them",
+                how="check the router web UI with an authorized account",
+            )
+        if area not in self.areas:
+            raise unsupported(self.name, f"the {area!r} settings")
+
     lists: ClassVar[dict[str, str]] = {}
     notes: ClassVar[list[str]] = []
     reservation_names: ClassVar[bool] = False  # can a static lease carry a name?

@@ -17,7 +17,9 @@ examples:
   router port-forward rm 0 --yes
   router port-forward clear --yes
 
-On Huawei, `list` is read-only. Multiple port ranges can share a rule number."""
+On Huawei, use `list` or preview removal with `router port-forward rm <number> --dry-run`.
+Confirm with --yes and the printed --expect-rule. Multiple port ranges can share a rule number.
+Huawei does not support adding or clearing rules."""
 
 VERBS = ("list", "add", "rm", "clear")
 
@@ -100,7 +102,7 @@ def run(argv: list[str]) -> int:
     p_rm = sub.add_parser("rm")
     p_rm.add_argument("index", type=int, help="rule number from `list`")
     C.add_router_args(p_rm)
-    C.add_write_args(p_rm)
+    C.add_write_args(p_rm, expect_rule=True)
     p_clear = sub.add_parser("clear")
     C.add_router_args(p_clear)
     C.add_write_args(p_clear)

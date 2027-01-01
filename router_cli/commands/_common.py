@@ -108,7 +108,7 @@ def end_sessions() -> list[str]:
         _KEEP_SESSION = False
 
 
-def add_write_args(p: argparse.ArgumentParser) -> None:
+def add_write_args(p: argparse.ArgumentParser, *, expect_rule: bool = False) -> None:
     g = p.add_argument_group("writing")
     g.add_argument(
         "--dry-run",
@@ -116,6 +116,8 @@ def add_write_args(p: argparse.ArgumentParser) -> None:
         help="print the exact HTTP request(s) instead of sending them",
     )
     g.add_argument("--yes", action="store_true", help="confirm a destructive change")
+    if expect_rule:
+        g.add_argument("--expect-rule", help="Huawei rule fingerprint from the dry run")
     g.add_argument(
         "--show-secrets",
         action="store_true",
@@ -297,7 +299,7 @@ def kv_lines(data: dict[str, Any], indent: str = "") -> str:
 def plan_json(
     plan: WritePlan, base_url: str, show_secrets: bool, dry_run: bool, executed: bool
 ) -> dict[str, Any]:
-    return {
+    result = {
         "dry_run": dry_run,
         "executed": executed,
         "summary": plan.summary,
@@ -307,12 +309,22 @@ def plan_json(
         "then": [d.description for d in plan.deferred],
         "notes": plan.notes,
     }
+    if plan.expect_rule is not None:
+        result["expect_rule"] = plan.expect_rule
+    if plan.target is not None:
+        result["target"] = plan.target
+    return result
 
 
 def print_plan(plan: WritePlan, base_url: str, show_secrets: bool) -> None:
     print(f"plan: {plan.summary}")
+    if plan.target is not None:
+        print("  target:")
+        print(kv_lines(plan.target, "    "))
     if not plan.verified:
         print("  (request shape inferred, not captured from this firmware)")
+    if plan.expect_rule is not None:
+        print(f"  confirmation: --yes --expect-rule {plan.expect_rule}")
     for note in plan.notes:
         print(f"  note: {note}")
     if plan.requests:
@@ -323,6 +335,29 @@ def print_plan(plan: WritePlan, base_url: str, show_secrets: bool) -> None:
         print(render_requests(plan.requests, base_url, show_secrets))
     for deferred in plan.deferred:
         print(f"\nthen: {deferred.description}")
+
+
+def _confirm_plan(
+    plan: WritePlan, args: argparse.Namespace, base: str, show: bool, as_json: bool
+) -> None:
+    if plan.destructive and not args.yes:
+        if not as_json:
+            print_plan(plan, base, show)
+            print()
+        raise ConfirmationRequired(
+            what="this change is destructive and needs --yes",
+            why=plan.summary,
+            how="review the request above (or run with --dry-run), then add --yes",
+        )
+    supplied = getattr(args, "expect_rule", None)
+    if plan.expect_rule is not None and supplied != plan.expect_rule:
+        raise ConfirmationRequired(
+            what="not removing a Huawei rule without a matching dry-run confirmation",
+            why="the rule is not confirmed or has changed since the preview",
+            how="preview again with --dry-run, then pass --yes and its --expect-rule value",
+        )
+    if supplied is not None and plan.expect_rule is None:
+        raise UsageError(what="--expect-rule is only used for Huawei rule removal")
 
 
 def run_plan(
@@ -347,18 +382,10 @@ def run_plan(
         if as_json:
             emit_json(plan_json(plan, base, show, dry_run=True, executed=False))
         else:
-            print("DRY RUN - nothing was sent.")
+            print("DRY RUN - no settings change was sent.")
             print_plan(plan, base, show)
         return 0
-    if plan.destructive and not args.yes:
-        if not as_json:
-            print_plan(plan, base, show)
-            print()
-        raise ConfirmationRequired(
-            what="this change is destructive and needs --yes",
-            why=plan.summary,
-            how="review the request above (or run with --dry-run), then add --yes",
-        )
+    _confirm_plan(plan, args, base, show, as_json)
     transport = driver.transport
     if isinstance(transport, HttpTransport):
         transport.allow_writes = True
@@ -367,7 +394,8 @@ def run_plan(
     finally:
         if isinstance(transport, HttpTransport):
             transport.allow_writes = False
-    result = after() if after else None
+    readback = plan.readback or after
+    result = readback() if readback else None
     if as_json:
         out = plan_json(plan, base, show, dry_run=False, executed=True)
         if result is not None:
