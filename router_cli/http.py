@@ -33,6 +33,15 @@ HTTPS ON THE LAN
     (same host, http -> https; a POST is re-sent, not turned into a GET) and from then on
     talks HTTPS to that host. Certificates of PRIVATE / link-local addresses are not verified
     (there is no CA for a router's LAN address); any other host is verified as usual.
+
+SESSION COOKIES (opt-in)
+    Most supported firmware keeps its session elsewhere (the Ubee: nothing, the session is
+    global; OpenWrt: the ubus session id in the body; Xiaomi: a token in the URL). A driver
+    whose firmware keys its session on a cookie (Huawei ONTs) sets ``HttpTransport.cookies``
+    to a ``CookieJar``; from then on every answer's Set-Cookie is kept and sent back. Left at
+    ``None`` (the default) no cookie is ever stored or sent. ``HttpRequest.headers`` adds
+    plain request headers (a Referer the firmware checks); they never appear in dry-run
+    output, so nothing secret may travel there that is not already a field.
 """
 
 from __future__ import annotations
@@ -45,6 +54,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from http.client import HTTPException
+from http.cookiejar import CookieJar
 from typing import Any, Literal, Protocol
 
 from ._errors import NetworkError, RouterError, SafetyError
@@ -80,6 +91,7 @@ class HttpRequest:
     json_body: Any = None
     secret_fields: frozenset[str] = frozenset()
     note: str = ""
+    headers: tuple[tuple[str, str], ...] = ()
 
     @property
     def content_type(self) -> str:
@@ -255,7 +267,7 @@ def unverified_tls_context() -> ssl.SSLContext:
 
 @dataclass
 class HttpTransport:
-    """Plain urllib. No cookies: neither supported router family needs one."""
+    """Plain urllib. No cookies unless a driver opts in with ``cookies`` (Huawei ONTs)."""
 
     base_url: str
     timeout: float = 8.0
@@ -265,6 +277,8 @@ class HttpTransport:
     # A Host header other than the URL's: a Xiaomi node reached over IPv6 link-local
     # (``https://[fe80::1%eth0]``) only answers for ``localhost``.
     host_header: str | None = None
+    # Opt-in session cookies, see the module docstring.
+    cookies: CookieJar | None = None
 
     def get(self, path: str) -> str:
         check_path(path)
@@ -290,6 +304,8 @@ class HttpTransport:
             req.add_header("Host", self.host_header)
         if data is not None:
             req.add_header("Content-Type", request.content_type)
+        for name, value in request.headers:
+            req.add_header(name, value)
         # With a forced Host header a redirect would name that host (``https://localhost/``):
         # never followed, it surfaces as an HTTP error instead.
         handlers: list[urllib.request.BaseHandler] = [
@@ -298,6 +314,8 @@ class HttpTransport:
         ctx = lan_tls_context(url)
         if ctx is not None:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        if self.cookies is not None:
+            handlers.append(urllib.request.HTTPCookieProcessor(self.cookies))
         opener = urllib.request.build_opener(*handlers)
         try:
             # codeql[py/full-ssrf]
@@ -320,7 +338,8 @@ class HttpTransport:
                 why=str(exc.reason),
                 how="check the host and driver (`router detect`)",
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, HTTPException) as exc:
+            # a gateway that drops the connection mid-answer is unreachable, not a traceback
             reason = getattr(exc, "reason", exc)
             raise NetworkError(
                 what=f"could not reach {self.base_url}",

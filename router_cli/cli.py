@@ -39,7 +39,10 @@ def _discover() -> dict[str, tuple[str, str]]:
     return dict(sorted(found.items()))
 
 
-_HEADLINE = "router — the home router from the command line (Ubee EVW32C, OpenWrt)"
+_HEADLINE = (
+    "router — the home router from the command line "
+    "(Ubee EVW32C, OpenWrt, Xiaomi MiWiFi, Huawei HG8xxx)"
+)
 _CLOSING = "every command takes --json; every write takes --dry-run. `router <command> --help`."
 
 _COMMAND_COLUMN = 16
@@ -47,8 +50,8 @@ _EXAMPLE_COLUMN = 44
 
 _GROUPS = (
     ("setup", ("login", "logout", "doctor", "detect", "drivers", "install-skill", "completion")),
-    ("look", ("status", "devices", "leases", "wan", "cm", "telephony")),
-    ("inventory", ("inventory", "scan", "alias", "oui")),
+    ("look", ("status", "uptime", "devices", "leases", "wan", "cm", "telephony")),
+    ("inventory", ("inventory", "discover", "scan", "alias", "oui")),
     ("change", ("reserve", "unreserve", "dhcp", "lan", "wifi", "wifi-acl", "wps", "port-forward")),
     ("security", ("firewall", "filter", "dmz", "options", "parental", "password")),
     ("more", ("vpn", "nas", "settings", "lists", "reboot", "raw")),
@@ -124,13 +127,12 @@ def _dispatch(args: list[str]) -> int:
         return EXIT_OK
     if head not in catalog:
         raise unknown_item("command", head, list(catalog))
+    from .commands import _common
+
     try:
         return _load(catalog[head][0])(args[1:])
     finally:
-        # Session hygiene: close any router admin session this command had to open
-        # (success or failure), unless --keep-session. See commands/_common.end_sessions.
-        from .commands import _common
-
+        # Close the session opened by this command, unless --keep-session was requested.
         _common.end_sessions()
 
 

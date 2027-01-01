@@ -11,16 +11,34 @@ import json
 import os
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from .. import credentials, drivers
-from .._errors import ConfirmationRequired, UsageError
+from .._errors import ConfirmationRequired, RouterError, UsageError
 from ..config import default_gateway
 from ..drivers.base import BaseDriver, WritePlan, execute
 from ..http import HttpTransport, normalize_base, render_requests
 from ..models import to_json
 
-DEFAULT_USERS = {"ubee_evw32c": "admin", "openwrt": "root", "miwifi": "admin"}
+DEFAULT_USERS = {
+    "ubee_evw32c": "admin",
+    "openwrt": "root",
+    "miwifi": "admin",
+    "huawei_hg8xxx": "root",
+}
+
+
+DRIVER_MISMATCH_NOTE = (
+    "A driver mismatch also exits 10: a driver explicitly selected for the host\n"
+    "(--driver, ROUTER_CLI_DRIVER, or credentials.json) does not match the router.\n"
+    "Run `router doctor` to identify the router and see the correct login command."
+)
+
+
+def driver_epilog(epilog: str | None = None) -> str:
+    """``epilog`` followed by the exit code every command that opens a driver can end in."""
+    return f"{epilog}\n\n{DRIVER_MISMATCH_NOTE}" if epilog else DRIVER_MISMATCH_NOTE
 
 
 def parser(prog: str, summary: str, epilog: str | None = None) -> argparse.ArgumentParser:
@@ -121,25 +139,25 @@ def resolve_host(args: argparse.Namespace) -> str:
     return normalize_base(host)
 
 
-def resolve_driver_name(args: argparse.Namespace, base_url: str, transport: HttpTransport) -> str:
-    explicit = getattr(args, "driver", None) or os.environ.get("ROUTER_CLI_DRIVER")
+def configured_driver(args: argparse.Namespace, base_url: str) -> tuple[str, str] | None:
+    """(driver, where it was set) from ``--driver``, ``ROUTER_CLI_DRIVER`` or the entry saved
+    for this host in credentials.json; None when nothing names one."""
+    explicit = getattr(args, "driver", None)
     if explicit:
-        return drivers.get(explicit).name
+        return drivers.get(explicit).name, "--driver"
+    from_env = os.environ.get("ROUTER_CLI_DRIVER")
+    if from_env:
+        return drivers.get(from_env).name, "ROUTER_CLI_DRIVER"
     saved = credentials.entry(base_url)
     if saved and saved.driver:
-        return drivers.get(saved.driver).name
-    found = drivers.detect(transport)
-    if found is None:
-        raise UsageError(
-            what=f"could not tell which router {base_url} is",
-            why="no driver recognised it (GET-only probes)",
-            how="pass --driver (see `router drivers`)",
-        )
-    return found[0]
+        return drivers.get(saved.driver).name, "credentials.json"
+    return None
 
 
 def resolve_user(args: argparse.Namespace, base_url: str, driver: str) -> str:
     saved = credentials.entry(base_url)
+    if saved and not credentials.entry_is_for(saved, driver):
+        saved = None  # saved for the device that used to be at this address
     return (
         getattr(args, "user", None)
         or os.environ.get("ROUTER_CLI_USER")
@@ -148,18 +166,89 @@ def resolve_user(args: argparse.Namespace, base_url: str, driver: str) -> str:
     )
 
 
-def open_driver(args: argparse.Namespace) -> BaseDriver:
+def open_driver(args: argparse.Namespace, *, observed: tuple[str, str] | None = None) -> BaseDriver:
     base = resolve_host(args)
     transport = HttpTransport(base, timeout=float(getattr(args, "timeout", 8.0) or 8.0))
-    name = resolve_driver_name(args, base, transport)
+    configured = configured_driver(args, base)
+    detected = observed if observed is not None else drivers.detect(transport)
+    host = credentials.host_key(base)
+    verdict = judge_driver(host, configured, detected, swapped=False)
+    if verdict.name is None:
+        if detected is None:
+            raise UsageError(
+                what=verdict.detail, why="no configured driver or matching probe", how=verdict.fix
+            )
+        raise RouterError(
+            what=verdict.detail,
+            why="the GET-only probe identified a different router family",
+            how=verdict.fix,
+        )
+    name = verdict.name
     cls = drivers.get(name)
     user = resolve_user(args, base, name)
 
     def creds() -> tuple[str, str] | None:
+        if detected is None:
+            return None
         secret = credentials.password_for(base, name, user)
         return (user, secret) if secret else None
 
     return track(cls(transport, creds), args)
+
+
+# ── a named driver that is not what answers ──────────────────────────────────
+@dataclass(frozen=True)
+class DriverVerdict:
+    """What to conclude about the driver for a host."""
+
+    name: str | None  # the driver the work goes on with; None: stop here
+    ok: bool | None
+    detail: str
+    fix: str
+
+
+def judge_driver(
+    host: str,
+    configured: tuple[str, str] | None,
+    found: tuple[str, str] | None,
+    swapped: bool,
+) -> DriverVerdict:
+    """Decide between the driver CONFIGURED for ``host`` (name, where it was set: --driver,
+    ROUTER_CLI_DRIVER or credentials.json) and the one whose GET-only probe FOUND the host
+    (name, model). A configured driver that is not the one that recognises the host is never
+    run against it: its pages answer HTTP 403 and its login can lock the real device."""
+    if found is None:
+        if configured is None:
+            return DriverVerdict(
+                None,
+                False,
+                f"could not tell which router {host} is: no driver recognised it (GET-only probes)",
+                "pass --driver (see `router drivers`)",
+            )
+        return DriverVerdict(configured[0], True, f"{configured[0]} (not auto-detected)", "")
+    name, model = found
+    if configured is None or configured[0] == name:
+        return DriverVerdict(name, True, f"{name} (detected {model})", "")
+    label = f"{drivers.get(name).vendor} {model}".strip()
+    wrong, source = configured
+    set_by = {"credentials.json": "saved for this host in credentials.json"}.get(
+        source, f"set by {source}"
+    )
+    detail = f"{wrong} is {set_by}, but {host} is a {label} (driver {name})" + (
+        " — the gateway behind this address was replaced (see gateway)" if swapped else ""
+    )
+    detect = f"`router detect --host {host}` shows what answers"
+    if source == "credentials.json":
+        user = DEFAULT_USERS.get(name, "admin")
+        fix = (
+            f"run `router login --driver {name} --host {host} --user {user}` (credentials.json "
+            f"holds one entry per host and this one is for the previous device); {detect}"
+        )
+    elif source == "--driver":
+        fix = f"drop --driver to auto-detect, or use --driver {name}; {detect}"
+    else:
+        fix = f"unset {source}, or set it to {name}; {detect}"
+    return DriverVerdict(None, False, detail, fix)
 
 
 # ── output ───────────────────────────────────────────────────────────────────

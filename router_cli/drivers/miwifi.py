@@ -71,7 +71,15 @@ from typing import Any, ClassVar
 
 from .._errors import NotLoggedInError, RouterCliError, RouterError
 from ..http import HttpRequest, Transport
-from ..models import Device, RouterInfo, is_mac, normalize_mac
+from ..models import (
+    Device,
+    RouterInfo,
+    Status,
+    format_uptime,
+    is_mac,
+    normalize_mac,
+    uptime_seconds,
+)
 from .base import BaseDriver, Capability
 
 # Not a secret: the fixed salt every Xiaomi router's web UI uses to hash the password before
@@ -183,6 +191,17 @@ def self_mac_of(status: dict[str, Any] | None) -> str | None:
     """This node's LAN MAC, from ``misystem/status`` (``hardware.mac``)."""
     hardware = (status or {}).get("hardware")
     return _mac(hardware.get("mac")) if isinstance(hardware, dict) else None
+
+
+def uptime_of(status: dict[str, Any] | None) -> int | None:
+    """Seconds since the node booted, or None if its status did not report uptime."""
+    value = (status or {}).get("upTime")
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    return uptime_seconds(value)
 
 
 def parse_clients(
@@ -337,7 +356,7 @@ class MiWiFi(BaseDriver):
     title: ClassVar[str] = "Xiaomi MiWiFi router / mesh (local LuCI JSON API)"
     vendor: ClassVar[str] = "Xiaomi"
     capabilities: ClassVar[frozenset[Capability]] = frozenset(
-        {Capability.DEVICES, Capability.LOGIN}
+        {Capability.DEVICES, Capability.LOGIN, Capability.STATUS}
     )
     access_point: ClassVar[bool] = True
     notes: ClassVar[list[str]] = [
@@ -477,6 +496,19 @@ class MiWiFi(BaseDriver):
             vendor="Xiaomi",
             firmware=str(data.get("romversion") or ""),
             hardware=str(data.get("hardware") or ""),
+        )
+
+    def uptime_s(self) -> int | None:
+        return uptime_of(self.api("misystem/status"))
+
+    def status(self) -> Status:
+        raw = self.api("misystem/status")
+        uptime = uptime_of(raw)
+        return Status(
+            router=self.info(),
+            uptime_s=uptime,
+            uptime_text=format_uptime(uptime) if uptime is not None else None,
+            extra={"lan_mac": self_mac_of(raw)},
         )
 
     def clients(self) -> list[MiClient]:

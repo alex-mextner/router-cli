@@ -249,6 +249,10 @@ class UbeeEVW32C(BaseDriver):
             serial=kv.get("ID_LABEL_TABLE_CABLE_MODEM_SERIAL_NUMBER", ""),
         )
 
+    def uptime_s(self) -> int | None:
+        text = self._fetch("UbeeSysInfo.asp").kv().get("ID_LABEL_TABLE_SYSTEM_UP_TIME")
+        return parse_uptime(text or "")
+
     def status(self) -> Status:
         sys_kv = self._fetch("UbeeSysInfo.asp").kv()
         info = RouterInfo(

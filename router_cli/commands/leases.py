@@ -11,7 +11,7 @@ SUMMARY = "DHCP leases and static reservations"
 
 
 def run(argv: list[str]) -> int:
-    p = C.parser(NAME, SUMMARY)
+    p = C.parser(NAME, SUMMARY, C.driver_epilog())
     C.add_router_args(p)
     p.add_argument("--reserved", action="store_true", help="only static reservations")
     args = p.parse_args(argv)

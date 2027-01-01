@@ -30,7 +30,7 @@ examples:
 
 
 def run(argv: list[str]) -> int:
-    p = C.parser(NAME, SUMMARY, epilog=EPILOG)
+    p = C.parser(NAME, SUMMARY, epilog=C.driver_epilog(EPILOG))
     p.add_argument("device", metavar="DEVICE", help=device_selector.HELP)
     p.add_argument("ip", nargs="?", help="the address to pin (default: the current one)")
     p.add_argument("--name", help="a name for the device")

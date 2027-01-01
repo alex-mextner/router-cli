@@ -13,7 +13,7 @@ SUMMARY = "reboot the router (needs --yes; there is no factory reset)"
 
 
 def run(argv: list[str]) -> int:
-    p = C.parser(NAME, SUMMARY)
+    p = C.parser(NAME, SUMMARY, C.driver_epilog())
     C.add_router_args(p)
     C.add_write_args(p)
     args = p.parse_args(argv)

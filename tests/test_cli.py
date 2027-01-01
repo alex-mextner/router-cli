@@ -47,11 +47,36 @@ def test_every_command_has_help(capsys: pytest.CaptureFixture[str]) -> None:
     capsys.readouterr()
 
 
+@pytest.mark.parametrize(
+    ("command", "unusable"),
+    [
+        ("uptime", "did not report an uptime"),
+        ("status", "answered something unusable"),
+    ],
+)
+def test_status_and_uptime_help_distinguish_exit_10_causes(
+    capsys: pytest.CaptureFixture[str], command: str, unusable: str
+) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main([command, "--help"])
+    assert exit_info.value.code == 0
+    out = capsys.readouterr().out
+    assert unusable in " ".join(out.split())
+    assert "A driver mismatch also exits 10" in out
+    assert "router doctor" in out
+
+
+def test_every_command_is_in_a_help_group_and_every_group_entry_is_a_command() -> None:
+    grouped = {name for _, names in cli._GROUPS for name in names}
+    assert grouped == set(cli._discover())  # nothing under "other:", nothing stale
+
+
 def test_drivers_json(capsys: pytest.CaptureFixture[str]) -> None:
     code, out = run(capsys, "drivers", "--json")
     data = json.loads(out)
-    assert code == 0 and set(data) == {"ubee_evw32c", "openwrt", "miwifi"}
+    assert code == 0 and set(data) == {"ubee_evw32c", "openwrt", "miwifi", "huawei_hg8xxx"}
     assert "ubee" in data["ubee_evw32c"]["aliases"]
+    assert "huawei" in data["huawei_hg8xxx"]["aliases"]
 
 
 def test_reserve_dry_run_json(fake_router: UbeeFake, capsys: pytest.CaptureFixture[str]) -> None:

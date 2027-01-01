@@ -11,7 +11,7 @@ SUMMARY = "cable modem: DOCSIS channels, signal levels, provisioning"
 
 
 def run(argv: list[str]) -> int:
-    p = C.parser(NAME, SUMMARY)
+    p = C.parser(NAME, SUMMARY, C.driver_epilog())
     C.add_router_args(p)
     args = p.parse_args(argv)
     driver = C.open_driver(args)
