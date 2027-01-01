@@ -53,6 +53,7 @@ from ..models import (
     WanInfo,
     is_mac,
     normalize_mac,
+    uptime_seconds,
     validate_ipv4,
 )
 from . import ubee_areas as A
@@ -84,11 +85,11 @@ def _is_ip(text: str) -> bool:
 
 
 def parse_uptime(text: str) -> int | None:
-    match = re.search(r"(\d+)\s*days?\s*(\d+)h:(\d+)m:(\d+)s", text or "")
+    match = re.search(r"\b(\d{1,10})\s*days?\s*(\d{1,2})h:(\d{1,2})m:(\d{1,2})s\b", text)
     if not match:
         return None
     d, h, m, s = (int(g) for g in match.groups())
-    return ((d * 24 + h) * 60 + m) * 60 + s
+    return uptime_seconds(((d * 24 + h) * 60 + m) * 60 + s)
 
 
 def parse_expiry(text: str) -> str | None:
@@ -108,6 +109,7 @@ class UbeeEVW32C(BaseDriver):
             Capability.STATUS,
             Capability.DEVICES,
             Capability.LEASES,
+            Capability.RESERVATIONS,
             Capability.RESERVE,
             Capability.PORT_FORWARD,
             Capability.PORT_FORWARD_ADD,

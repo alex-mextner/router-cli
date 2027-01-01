@@ -13,6 +13,7 @@ import warnings
 from pathlib import Path
 
 import pytest
+from helpers import UbusFake
 from huawei_fakes import HuaweiFake
 
 from router_cli import cli, credentials
@@ -305,6 +306,28 @@ def test_a_command_run_with_the_saved_driver_of_the_old_device_ends_in_the_docto
     assert "fix:  run `router login --driver huawei_hg8xxx --host 192.168.0.1 --user root`" in err
     assert "GET-only probe identified a different router family" in err
     assert lan.sent == [] and lan.logins == 0  # reads only: no login was sent to the new box
+
+
+def test_explicit_openwrt_still_reads_a_router_without_a_recognizable_web_page(
+    lan: HuaweiFake, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = UbusFake(
+        {
+            ("system", "board"): lambda args: {"model": "Example OpenWrt"},
+            ("system", "info"): lambda args: {"uptime": 5},
+            ("network.interface", "dump"): lambda args: {"interface": []},
+        }
+    )
+    monkeypatch.setattr(fake, "get", lambda path: "no web UI")
+    monkeypatch.setattr(_common, "HttpTransport", lambda base, timeout=8.0: fake)
+    credentials.store(HOST, "openwrt", "root", "secret")
+    assert cli.main(["status", "--host", HOST]) == 8
+    assert fake.calls == []
+    capsys.readouterr()
+
+    assert cli.main(["status", "--host", HOST, "--driver", "openwrt", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["router"]["model"] == "Example OpenWrt"
+    assert sum((obj, method) == ("session", "login") for obj, method, _ in fake.calls) == 1
 
 
 def test_replaced_openwrt_password_is_never_sent(

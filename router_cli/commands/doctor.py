@@ -304,24 +304,21 @@ def _driver_checks(
 def _session_checks(
     args: argparse.Namespace, check: Check, base: str, name: str, found: tuple[str, str] | None
 ) -> int:
-    args.driver = name
     user = C.resolve_user(args, base, name)
-    has_creds = bool(credentials.password_for(base, name, user))
-    check(
-        "router",
-        "credentials",
-        has_creds or None,
-        f"{user}: {'stored' if has_creds else 'none stored'}",
-        "" if has_creds else "run `router login`",
-    )
     try:
         driver = C.open_driver(args, observed=found)
+        pair = driver.credentials() if driver.credentials else None
+        check(
+            "router",
+            "credentials",
+            True if pair else None,
+            f"{user}: {'stored and usable' if pair else 'no usable stored login'}",
+            "" if pair else "run `router login` or confirm the router with --driver",
+        )
         active = driver.session_active()
-        if not active and has_creds:
-            creds = driver.credentials() if driver.credentials else None
-            if creds:
-                driver.login(*creds)
-                active = driver.session_active()
+        if not active and pair:
+            driver.login(*pair)
+            active = driver.session_active()
         check(
             "router",
             "session",

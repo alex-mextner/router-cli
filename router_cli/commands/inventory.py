@@ -86,7 +86,7 @@ def update(driver: BaseDriver, resolve: bool = False) -> dict[str, Any]:
     uptime_at = now_iso()
     devices = driver.devices()
     try:
-        reservations = driver.reservations() if driver.supports(Capability.RESERVE) else None
+        reservations = driver.reservations() if driver.supports(Capability.RESERVATIONS) else None
     except RouterCliError:
         reservations = None
     extra = resolve_names(devices) if resolve else {}

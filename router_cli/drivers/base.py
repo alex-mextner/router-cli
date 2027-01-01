@@ -35,6 +35,7 @@ class Capability(StrEnum):
     STATUS = "status"
     DEVICES = "devices"
     LEASES = "leases"
+    RESERVATIONS = "reservations"
     RESERVE = "reserve"
     PORT_FORWARD = "port-forward"
     PORT_FORWARD_ADD = "port-forward-add"

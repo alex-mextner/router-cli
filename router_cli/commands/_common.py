@@ -186,9 +186,10 @@ def open_driver(args: argparse.Namespace, *, observed: tuple[str, str] | None = 
     name = verdict.name
     cls = drivers.get(name)
     user = resolve_user(args, base, name)
+    explicitly_selected = configured is not None and configured[1] == "--driver"
 
     def creds() -> tuple[str, str] | None:
-        if detected is None:
+        if detected is None and not explicitly_selected:
             return None
         secret = credentials.password_for(base, name, user)
         return (user, secret) if secret else None

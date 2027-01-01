@@ -330,6 +330,30 @@ def test_a_bad_password_is_tried_exactly_once() -> None:
         assert "wrong" not in text and "d3Jvbmc=" not in text  # the password is never echoed
 
 
+def test_two_local_logins_cannot_both_pass_the_same_lockout_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ROUTER_CLI_CONFIG_DIR", str(tmp_path))
+    fake = HuaweiFake(bad_attempts=1)
+    first = driver_for(fake)
+    second = driver_for(fake)
+    send = fake.send
+    interleaved = False
+
+    def interleave_at_the_login_token(request: HttpRequest) -> str:
+        nonlocal interleaved
+        if request.path == "/asp/GetRandCount.asp" and not interleaved:
+            interleaved = True
+            with pytest.raises(NotLoggedInError, match="another local command"):
+                second.login("root", "incorrect")
+        return send(request)
+
+    monkeypatch.setattr(fake, "send", interleave_at_the_login_token)
+    with pytest.raises(NotLoggedInError, match="rejected the login"):
+        first.login("root", "incorrect")
+    assert interleaved and fake.logins == 1 and fake.bad_attempts == 2
+
+
 def test_a_rejection_the_gateway_did_not_count_says_it_may_not_be_a_wrong_password() -> None:
     """A wrong password moves the page's bad-attempt counter. A login that set no cookie and
     moved nothing is a firmware answering differently from the documented flow."""
@@ -725,13 +749,26 @@ def test_inventory_update_polls_a_huawei_gateway(
 ) -> None:
     assert cli.main(["inventory", "update", "--json"]) == 0
     summary = json.loads(capsys.readouterr().out)
-    assert summary["seen"] == 4 and summary["reservations"] is None
+    assert summary["seen"] == 4 and summary["reservations"] == 2
     assert summary["router"] == {
         "driver": "huawei_hg8xxx",
         "model": "HG8145X6-X0",
         "host": "192.168.0.1",
     }
     assert cli_gateway.logins == 1 and cli_gateway.logouts == 1  # one login served the poll
+
+
+def test_a_disabled_reservation_is_not_reported_as_active() -> None:
+    fake = HuaweiFake()
+    static = "/html/bbsp/dhcpstatic/dhcpstatic.asp"
+    fake.overrides[static] = fixture("dhcpstatic.asp").replace(
+        'DHCPStaticAddress.2","1"', 'DHCPStaticAddress.2","0"'
+    )
+    driver = driver_for(fake)
+    assert [reservation.ip for reservation in driver.reservations()] == ["192.168.0.250"]
+    leases = {lease.mac: lease for lease in driver.leases()}
+    assert leases["02:00:00:00:00:20"].kind == "reservation"
+    assert leases["02:00:00:00:00:11"].kind != "reservation"
 
 
 def test_router_login_stores_the_credentials_per_host_and_closes_its_session(

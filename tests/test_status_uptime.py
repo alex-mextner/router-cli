@@ -102,6 +102,11 @@ SAYS_UPTIME: list[Any] = [
 SAYS_NOTHING: list[Any] = [
     # the Ubee passes on the words its page used; the others have nothing to write
     pytest.param(lambda: ubee("not a duration"), "not a duration", id="ubee"),
+    pytest.param(
+        lambda: ubee("1000000000 days 00h:00m:00s"),
+        "1000000000 days 00h:00m:00s",
+        id="ubee-overflow",
+    ),
     pytest.param(lambda: openwrt({"load": [0, 0, 0]}), None, id="openwrt"),
     pytest.param(lambda: huawei(page_has_uptime=False), None, id="huawei"),
     pytest.param(lambda: xiaomi(None), None, id="miwifi"),

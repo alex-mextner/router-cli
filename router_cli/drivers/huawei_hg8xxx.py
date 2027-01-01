@@ -71,6 +71,7 @@ from ..http import HttpRequest, HttpTransport, Transport
 from ..models import (
     Device,
     Lease,
+    Reservation,
     RouterInfo,
     Status,
     WanInfo,
@@ -80,6 +81,7 @@ from ..models import (
     normalize_mac,
     uptime_seconds,
 )
+from ._huawei_lock import login_guard
 from .base import BaseDriver, Capability, SettingSpec
 
 ROOT = "/"
@@ -389,6 +391,7 @@ class HuaweiHG8xxx(BaseDriver):
             Capability.STATUS,
             Capability.DEVICES,
             Capability.LEASES,
+            Capability.RESERVATIONS,
             Capability.SETTINGS,
             Capability.LOGIN,
         }
@@ -521,6 +524,10 @@ class HuaweiHG8xxx(BaseDriver):
         )
 
     def login(self, user: str, password: str) -> None:
+        with login_guard():
+            self._login_attempt(user, password)
+
+    def _login_attempt(self, user: str, password: str) -> None:
         page = self._login_page()
         self._check_login_page(page)
         self._jar().clear()
@@ -770,13 +777,15 @@ class HuaweiHG8xxx(BaseDriver):
             if is_mac(row.get("AssociatedDeviceMACAddress", ""))
         }
 
-    def _reservations(self) -> list[tuple[str, str]]:
+    def reservations(self) -> list[Reservation]:
         page = parse_data_page(self._read(DHCP_STATIC))
         rows = page.find("static DHCP", ("stDhcp",), ("ipAddress", "macAddress"))
         return [
-            (normalize_mac(row["macAddress"]), row["ipAddress"])
+            Reservation(normalize_mac(row["macAddress"]), row["ipAddress"])
             for row in rows
-            if is_mac(row.get("macAddress", "")) and is_ipv4(row.get("ipAddress", ""))
+            if row.get("Enable", "1").lower() not in {"0", "false"}
+            and is_mac(row.get("macAddress", ""))
+            and is_ipv4(row.get("ipAddress", ""))
         ]
 
     def leases(self) -> list[Lease]:
@@ -794,11 +803,11 @@ class HuaweiHG8xxx(BaseDriver):
                 kind="static" if static else "dynamic",
                 active=row.get("DevStatus", "").lower() == "online",
             )
-        for mac, ip in self._reservations():
-            seen = out.get(mac)
-            out[mac] = Lease(
-                mac=mac,
-                ip=ip,
+        for reservation in self.reservations():
+            seen = out.get(reservation.mac)
+            out[reservation.mac] = Lease(
+                mac=reservation.mac,
+                ip=reservation.ip,
                 hostname=seen.hostname if seen else None,
                 kind="reservation",
                 active=seen.active if seen else False,

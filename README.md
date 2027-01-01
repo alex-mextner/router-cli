@@ -45,6 +45,8 @@ Use `router detect --host 192.0.2.1` to identify a Huawei gateway, then run
 address. Use the password for that device and account; it is prompted for and is not shown.
 If the router at an address was replaced, `router doctor` identifies the driver mismatch
 before using the saved password. A restricted provider account may hide some pages.
+If no router family can be detected, saved credentials are used only when you explicitly
+select the driver, for example `--driver openwrt` on an OpenWrt router without LuCI.
 
 `router uptime` reports the boot time and restarts found in past inventory readings.
 `router inventory update` records an uptime reading when the router reports one;

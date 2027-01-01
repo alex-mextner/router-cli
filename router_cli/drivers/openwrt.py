@@ -86,6 +86,7 @@ class OpenWrt(BaseDriver):
             Capability.STATUS,
             Capability.DEVICES,
             Capability.LEASES,
+            Capability.RESERVATIONS,
             Capability.RESERVE,
             Capability.PORT_FORWARD,
             Capability.PORT_FORWARD_ADD,
