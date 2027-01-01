@@ -28,11 +28,10 @@ DRY RUN
     wire, with password fields redacted unless asked otherwise.
 
 HTTPS ON THE LAN
-    Some routers (Xiaomi) answer ``http://`` with a redirect to ``https://`` on the same
-    address and a self-signed certificate. ``HttpTransport`` follows exactly that upgrade
-    (same host, http -> https; a POST is re-sent, not turned into a GET) and from then on
-    talks HTTPS to that host. Certificates of PRIVATE / link-local addresses are not verified
-    (there is no CA for a router's LAN address); any other host is verified as usual.
+    Redirects stay on the same host and port, except an HTTP-to-HTTPS upgrade from
+    port 80 to 443. Each redirected request is a GET without body or caller headers and
+    must pass the path guard. Certificates of private or link-local addresses are not
+    verified; any other host is verified as usual.
 
 SESSION COOKIES (opt-in)
     Most supported firmware keeps its session elsewhere (the Ubee: nothing, the session is
@@ -46,6 +45,7 @@ SESSION COOKIES (opt-in)
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import re
@@ -58,7 +58,7 @@ from http.client import HTTPException
 from http.cookiejar import CookieJar
 from typing import Any, Literal, Protocol
 
-from ._errors import NetworkError, RouterError, SafetyError
+from ._errors import NetworkError, PostOutcomeUnknownError, RouterCliError, RouterError, SafetyError
 
 Kind = Literal["read", "login", "logout", "write"]
 
@@ -175,7 +175,12 @@ def check_path(path: str, allow_logout: bool = False) -> None:
     ``allow_logout`` (only for ``kind="logout"`` requests) lets "logout" through; every
     other word stays refused.
     """
-    bare = urllib.parse.urlsplit(path).path.lower()
+    path_only = (
+        path.partition("?")[0].partition("#")[0]
+        if path.startswith("/")
+        else (urllib.parse.urlsplit(path).path)
+    )
+    bare = urllib.parse.unquote(path_only).lower()
     for word in DANGEROUS_PATH_WORDS:
         if allow_logout and word == "logout":
             continue
@@ -202,9 +207,46 @@ class _UpgradeToHttps(Exception):
         self.url = url
 
 
+def _unknown_post(why: str) -> PostOutcomeUnknownError:
+    return PostOutcomeUnknownError(
+        what="POST sent; outcome unknown",
+        why=why,
+        how="check the router state before retrying",
+    )
+
+
+def _port(url: urllib.parse.SplitResult) -> int:
+    port = url.port
+    return port if port is not None else (443 if url.scheme == "https" else 80)
+
+
+def _redirect_upgrade(source: str, target: str) -> bool | None:
+    """True for a safe scheme upgrade, False for a same-service redirect, None if refused."""
+    try:
+        old, new = urllib.parse.urlsplit(source), urllib.parse.urlsplit(target)
+        old_port, new_port = _port(old), _port(new)
+    except ValueError:
+        return None
+    upgrade = (old.scheme, new.scheme) == ("http", "https")
+    if (
+        new.scheme not in ("http", "https")
+        or new.hostname != old.hostname
+        or new.username is not None
+        or (old.scheme, new.scheme) == ("https", "http")
+    ):
+        return None
+    if new_port != old_port and not (upgrade and (old_port, new_port) == (80, 443)):
+        return None
+    return upgrade
+
+
 class _RedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Follow redirects as urllib does, except a same-host http -> https upgrade, which the
-    transport handles itself (switching its base URL; re-sending a POST as a POST)."""
+    """Keep redirects on this device's HTTP service and apply the read path guard."""
+
+    def __init__(self, *, allow_logout: bool = False, user_agent: str = "router-cli") -> None:
+        self.allow_logout = allow_logout
+        self.user_agent = user_agent
+        self.post_answered = False
 
     def redirect_request(
         self,
@@ -215,10 +257,18 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
-        if old.scheme == "http" and new.scheme == "https" and old.hostname == new.hostname:
+        self.post_answered |= req.get_method() == "POST"
+        upgrade = _redirect_upgrade(req.full_url, newurl)
+        if upgrade is None:
+            return None
+        check_path(newurl, allow_logout=self.allow_logout)
+        if upgrade:
             raise _UpgradeToHttps(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            redirected.headers.clear()
+            redirected.add_header("User-Agent", self.user_agent)
+        return redirected
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -279,9 +329,12 @@ class HttpTransport:
     host_header: str | None = None
     # Opt-in session cookies, see the module docstring.
     cookies: CookieJar | None = None
+    _checked_scheme: bool = field(default=False, init=False, repr=False)
 
     def get(self, path: str) -> str:
         check_path(path)
+        if path == "/":
+            self._checked_scheme = True
         return self._do(HttpRequest("GET", path))
 
     def send(self, request: HttpRequest) -> str:
@@ -293,10 +346,18 @@ class HttpTransport:
                 why="this transport was opened read-only",
                 how="this is a bug in router-cli: writes must go through the write plan",
             )
+        if (
+            request.method == "POST"
+            and request.kind in ("login", "write")
+            and not (self._checked_scheme or self.host_header)
+            and self.base_url.startswith("http://")
+        ):
+            # A firmware redirect should establish HTTPS before sending any login or write body.
+            with contextlib.suppress(RouterCliError):
+                self.get("/")
         return self._do(request)
 
-    def _do(self, request: HttpRequest, upgraded: bool = False) -> str:
-        url = self.base_url + request.path
+    def _request(self, request: HttpRequest, url: str) -> urllib.request.Request:
         data = request.body() if request.method != "GET" else None
         req = urllib.request.Request(url, data=data, method=request.method)
         req.add_header("User-Agent", self.user_agent)
@@ -306,50 +367,105 @@ class HttpTransport:
             req.add_header("Content-Type", request.content_type)
         for name, value in request.headers:
             req.add_header(name, value)
-        # With a forced Host header a redirect would name that host (``https://localhost/``):
-        # never followed, it surfaces as an HTTP error instead.
+        return req
+
+    def _opener(self, url: str, redirect: _RedirectHandler) -> urllib.request.OpenerDirector:
+        # The forced Host header can name localhost rather than the device we connected to.
         handlers: list[urllib.request.BaseHandler] = [
-            _NoRedirectHandler() if self.host_header else _RedirectHandler()
+            _NoRedirectHandler() if self.host_header else redirect
         ]
         ctx = lan_tls_context(url)
         if ctx is not None:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         if self.cookies is not None:
             handlers.append(urllib.request.HTTPCookieProcessor(self.cookies))
-        opener = urllib.request.build_opener(*handlers)
+        return urllib.request.build_opener(*handlers)
+
+    def _do(self, request: HttpRequest, upgraded: bool = False) -> str:
+        url = self.base_url + request.path
+        req = self._request(request, url)
+        redirect = _RedirectHandler(
+            allow_logout=request.kind == "logout", user_agent=self.user_agent
+        )
+        uncertain = request.method == "POST" and request.kind in ("login", "write", "logout")
+        opener = self._opener(url, redirect)
+        answered = False
         try:
             # codeql[py/full-ssrf]
             # Justified: talking to the router the user named (--host / credentials.json) is
             # the entire purpose of this CLI; the path is fixed by the driver or refused by
             # check_path, and nothing here runs server-side on behalf of a remote caller.
             with opener.open(req, timeout=self.timeout) as response:
+                answered = True
                 raw: bytes = response.read()
         except _UpgradeToHttps as exc:
-            if upgraded:
-                raise NetworkError(
-                    what=f"{self.base_url} keeps redirecting to HTTPS", why=exc.url, how=""
-                ) from None
-            parts = urllib.parse.urlsplit(exc.url)
-            self.base_url = f"https://{parts.netloc}"
-            return self._do(request, upgraded=True)
+            return self._after_upgrade(exc, request, upgraded, uncertain)
+        except SafetyError as exc:
+            if uncertain and redirect.post_answered:
+                raise _unknown_post(
+                    "the redirect target is blocked by the read path guard"
+                ) from exc
+            raise
         except urllib.error.HTTPError as exc:
-            raise RouterError(
-                what=f"{request.method} {url} answered HTTP {exc.code}",
-                why=str(exc.reason),
-                how="check the host and driver (`router detect`)",
-            ) from exc
+            raise _http_error(exc, req, uncertain, redirect.post_answered) from exc
         except (urllib.error.URLError, TimeoutError, OSError, HTTPException) as exc:
-            # a gateway that drops the connection mid-answer is unreachable, not a traceback
-            reason = getattr(exc, "reason", exc)
-            raise NetworkError(
-                what=f"could not reach {self.base_url}",
-                why=str(reason),
-                how="check the router address (`--host`) and that this machine is on its LAN",
+            raise _network_error(
+                exc, self.base_url, uncertain, answered or redirect.post_answered
             ) from exc
         if request.kind == "write":
             self.sent.append(request)
         # Consumer firmware is not reliably UTF-8 (the Ubee's footers are Latin-1).
         return raw.decode("utf-8", errors="replace")
+
+    def _after_upgrade(
+        self, error: _UpgradeToHttps, request: HttpRequest, upgraded: bool, uncertain: bool
+    ) -> str:
+        if upgraded:
+            raise NetworkError(
+                what=f"{self.base_url} keeps redirecting to HTTPS", why=error.url, how=""
+            ) from None
+        parts = urllib.parse.urlsplit(error.url)
+        self.base_url = f"https://{parts.netloc}"
+        if uncertain:
+            raise _unknown_post(
+                "the router redirected to HTTPS; the body was not replayed"
+            ) from None
+        if request.method != "GET":
+            raise RouterError(
+                what="the router redirected a POST read to HTTPS",
+                why="the request body was not replayed",
+                how="use an explicit https:// host",
+            ) from None
+        return self._do(HttpRequest("GET", request.path, kind=request.kind), upgraded=True)
+
+
+def _http_error(
+    error: urllib.error.HTTPError,
+    request: urllib.request.Request,
+    uncertain: bool,
+    post_answered: bool,
+) -> RouterCliError:
+    if uncertain and (post_answered or 300 <= error.code < 400):
+        return _unknown_post("the redirect was refused or its follow-up failed")
+    return RouterError(
+        what=f"{request.get_method()} {request.full_url} answered HTTP {error.code}",
+        why=str(error.reason),
+        how="check the host and driver (`router detect`)",
+    )
+
+
+def _network_error(
+    error: OSError | HTTPException, base_url: str, uncertain: bool, answered: bool
+) -> RouterCliError:
+    # urllib wraps connection and send failures; waiting for the response is not wrapped.
+    if uncertain and (answered or not isinstance(error, urllib.error.URLError)):
+        return _unknown_post("the router did not finish its answer")
+    reason = getattr(error, "reason", error)
+    return NetworkError(
+        what=f"could not reach {base_url}",
+        why=str(reason),
+        how="check the router address (`--host`) and that this machine is on its LAN",
+    )
 
 
 @dataclass

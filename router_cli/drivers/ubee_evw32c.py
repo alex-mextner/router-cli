@@ -34,6 +34,7 @@ from .. import htmlform
 from .._errors import (
     MissingTargetError,
     NotLoggedInError,
+    PostOutcomeUnknownError,
     RouterCliError,
     RouterError,
     UsageError,
@@ -168,15 +169,29 @@ class UbeeEVW32C(BaseDriver):
         # system page, a bad one lands on the login form again. Checking the session alone
         # would not do, because the session is global — with Home Assistant logged in, the
         # admin pages are readable whatever password was just tried.
-        response = self.transport.send(
-            HttpRequest(
-                "POST",
-                LOGIN_PATH,
-                kind="login",
-                fields=(("loginUsername", user), ("loginPassword", password)),
-                secret_fields=frozenset({"loginPassword"}),
+        try:
+            response = self.transport.send(
+                HttpRequest(
+                    "POST",
+                    LOGIN_PATH,
+                    kind="login",
+                    fields=(("loginUsername", user), ("loginPassword", password)),
+                    secret_fields=frozenset({"loginPassword"}),
+                )
             )
-        )
+        except PostOutcomeUnknownError as exc:
+            from ..commands._common import keep_session_requested
+
+            self._opened_session = True
+            if keep_session_requested():
+                cleanup = "logout skipped by --keep-session"
+            else:
+                cleanup = (
+                    "logout was sent" if self.end_session() else "logout could not be confirmed"
+                )
+            raise PostOutcomeUnknownError(
+                what=f"{exc.what}; {cleanup}", why=exc.why, how=exc.how
+            ) from exc
         if not self._is_login(response):
             # A session is (now) open because of this POST — ours to close afterwards.
             self._opened_session = True
