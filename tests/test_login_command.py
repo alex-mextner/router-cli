@@ -323,11 +323,17 @@ def test_explicit_openwrt_still_reads_a_router_without_a_recognizable_web_page(
     credentials.store(HOST, "openwrt", "root", "secret")
     assert cli.main(["status", "--host", HOST]) == 8
     assert fake.calls == []
-    capsys.readouterr()
+    assert "--driver openwrt" in capsys.readouterr().err
 
     assert cli.main(["status", "--host", HOST, "--driver", "openwrt", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["router"]["model"] == "Example OpenWrt"
     assert sum((obj, method) == ("session", "login") for obj, method, _ in fake.calls) == 1
+
+    credentials.store(HOST, "", "root", "secret")
+    fake.calls.clear()
+    assert cli.main(["status", "--host", HOST, "--driver", "openwrt"]) == 8
+    capsys.readouterr()
+    assert fake.calls == []
 
 
 def test_replaced_openwrt_password_is_never_sent(

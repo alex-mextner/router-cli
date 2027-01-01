@@ -758,6 +758,29 @@ def test_inventory_update_polls_a_huawei_gateway(
     assert cli_gateway.logins == 1 and cli_gateway.logouts == 1  # one login served the poll
 
 
+def test_inventory_keeps_known_reservations_when_only_part_of_the_page_readable(
+    cli_gateway: HuaweiFake, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def reservations() -> set[str]:
+        assert cli.main(["inventory", "list", "--filter", "all", "--json"]) == 0
+        return {
+            device["reserved_ip"]
+            for device in json.loads(capsys.readouterr().out)["devices"]
+            if device["reserved_ip"]
+        }
+
+    assert cli.main(["inventory", "update", "--json"]) == 0
+    capsys.readouterr()
+    before = reservations()
+    assert len(before) == 2
+    cli_gateway.overrides["/html/bbsp/dhcpstatic/dhcpstatic.asp"] = fixture(
+        "dhcpstatic.asp"
+    ).replace('DHCPStaticAddress.2","1"', 'DHCPStaticAddress.2",1')
+    assert cli.main(["inventory", "update", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["reservations"] is None
+    assert reservations() == before
+
+
 def test_a_disabled_reservation_is_not_reported_as_active() -> None:
     fake = HuaweiFake()
     static = "/html/bbsp/dhcpstatic/dhcpstatic.asp"

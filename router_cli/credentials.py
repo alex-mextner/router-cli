@@ -157,13 +157,14 @@ def entry_is_for(found: Entry, driver: str) -> bool:
     return canonical(found.driver) == canonical(driver)
 
 
-def password_for(host: str, driver: str, user: str) -> str | None:
-    """The file's password for this host (if it was saved for this driver and the user
-    matches), else the keyring's."""
+def password_for(host: str, driver: str, user: str, *, require_driver: bool = False) -> str | None:
+    """Use the matching file entry or the driver-specific keyring. Unverified targets
+    require a named driver in file credentials."""
     found = entry(host)
     if (
         found
         and found.password
+        and (found.driver or not require_driver)
         and entry_is_for(found, driver)
         and (not user or not found.username or found.username == user)
     ):

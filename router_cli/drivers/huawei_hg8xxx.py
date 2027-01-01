@@ -264,7 +264,12 @@ class DataPage:
         return [c for c, names in self.declared.items() if all(f in names for f in fields)]
 
     def find(
-        self, label: str, classes: tuple[str, ...], fields: tuple[str, ...]
+        self,
+        label: str,
+        classes: tuple[str, ...],
+        fields: tuple[str, ...],
+        *,
+        complete: bool = False,
     ) -> list[dict[str, str]]:
         """Rows of the named classes (else of any class that has all of ``fields``).
 
@@ -280,7 +285,7 @@ class DataPage:
                 f"it declares no {' / '.join(classes)}, nor any record with {', '.join(fields)}",
             )
         found = [row for name in chosen for row in self.rows.get(name, [])]
-        if not found and any(self.unparsed.get(name) for name in chosen):
+        if (complete or not found) and any(self.unparsed.get(name) for name in chosen):
             raise _differs(
                 f"the Huawei {label} page has rows router-cli cannot read",
                 "its records are built from arguments that are not plain strings",
@@ -779,7 +784,7 @@ class HuaweiHG8xxx(BaseDriver):
 
     def reservations(self) -> list[Reservation]:
         page = parse_data_page(self._read(DHCP_STATIC))
-        rows = page.find("static DHCP", ("stDhcp",), ("ipAddress", "macAddress"))
+        rows = page.find("static DHCP", ("stDhcp",), ("ipAddress", "macAddress"), complete=True)
         return [
             Reservation(normalize_mac(row["macAddress"]), row["ipAddress"])
             for row in rows

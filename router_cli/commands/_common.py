@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .. import credentials, drivers
-from .._errors import ConfirmationRequired, RouterError, UsageError
+from .._errors import ConfirmationRequired, NotLoggedInError, RouterError, UsageError
 from ..config import default_gateway
 from ..drivers.base import BaseDriver, WritePlan, execute
 from ..http import HttpTransport, normalize_base, render_requests
@@ -190,8 +190,12 @@ def open_driver(args: argparse.Namespace, *, observed: tuple[str, str] | None = 
 
     def creds() -> tuple[str, str] | None:
         if detected is None and not explicitly_selected:
-            return None
-        secret = credentials.password_for(base, name, user)
+            raise NotLoggedInError(
+                what=f"could not verify the router family at {host}",
+                why="the saved login was not used without a matching GET-only probe",
+                how=f"if you know this is {name}, repeat the command with --driver {name}",
+            )
+        secret = credentials.password_for(base, name, user, require_driver=detected is None)
         return (user, secret) if secret else None
 
     return track(cls(transport, creds), args)
