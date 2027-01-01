@@ -20,6 +20,8 @@ SUMMARY = "show/keys/set any settings area by name"
 
 
 def _named(driver: BaseDriver, args: argparse.Namespace, for_write: bool) -> list[str]:
+    if args.area in driver.unavailable_areas:
+        driver.require_area(args.area)
     if args.area not in driver.areas:
         raise unknown_item("settings area", args.area, sorted(driver.areas))
     return [str(args.area)]
@@ -29,7 +31,7 @@ def _area_arg(p: argparse.ArgumentParser) -> None:
     p.add_argument("area")
 
 
-_run = _area.make(NAME, SUMMARY, _named, extra_args=_area_arg)
+_run = _area.make(NAME, SUMMARY, _named, extra_args=_area_arg, expect_rule=True)
 
 
 def run(argv: list[str]) -> int:

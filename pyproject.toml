@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "router-cli"
-version = "0.2.0"
+version = "0.3.0"
 description = "The home router from the command line: devices, leases, Wi-Fi, firewall, uptime and inventory for Ubee EVW32C, OpenWrt, Xiaomi MiWiFi and Huawei GPON gateways. JSON output and dry-run for writes."
 readme = "README.md"
 requires-python = ">=3.11"

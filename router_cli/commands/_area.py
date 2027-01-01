@@ -16,7 +16,7 @@ import argparse
 from collections.abc import Callable
 from typing import Any
 
-from .._errors import UsageError, unsupported
+from .._errors import UsageError
 from ..drivers.base import BaseDriver, Capability
 from . import _common as C
 
@@ -25,8 +25,7 @@ Resolver = Callable[[BaseDriver, argparse.Namespace, bool], list[str]]
 
 def fixed(area: str) -> Resolver:
     def resolve(driver: BaseDriver, args: argparse.Namespace, for_write: bool) -> list[str]:
-        if area not in driver.areas:
-            raise unsupported(driver.name, f"the {area!r} settings")
+        driver.require_area(area)
         return [area]
 
     return resolve
@@ -38,6 +37,7 @@ def make(
     resolver: Resolver,
     *,
     writable: bool = True,
+    expect_rule: bool = False,
     extra_args: Callable[[argparse.ArgumentParser], None] | None = None,
     epilog: str | None = None,
 ) -> Callable[[list[str]], int]:
@@ -62,7 +62,7 @@ def make(
                 p.add_argument("--show-secrets", action="store_true", help="reveal passwords/keys")
             if verb == "set":
                 p.add_argument("assignments", nargs="+", metavar="key=value")
-                C.add_write_args(p)
+                C.add_write_args(p, expect_rule=expect_rule)
         args = top.parse_args(argv)
         driver = C.open_driver(args)
         driver.require(Capability.SETTINGS, f"{name} settings")

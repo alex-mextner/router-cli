@@ -37,8 +37,7 @@ def run(argv: list[str]) -> int:
     args = top.parse_args(argv)
 
     driver = C.open_driver(args)
-    if "wps" not in driver.areas:
-        raise unsupported(driver.name, "WPS")
+    driver.require_area("wps")
     if args.verb == "show":
         data = driver.read_area("wps", show_secrets=args.show_secrets)
         if args.json:

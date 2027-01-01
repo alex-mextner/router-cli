@@ -10,7 +10,9 @@ _run = _area.make(
     NAME,
     SUMMARY,
     _area.fixed("dmz"),
-    epilog="Use `router dmz list` to read configured entries. On Huawei this command is read-only.",
+    expect_rule=True,
+    epilog="Use `router dmz list` to read configured entries. On Huawei, preview removal with "
+    "`router dmz set remove=<number> --dry-run`; confirm with --yes and the printed --expect-rule.",
 )
 
 

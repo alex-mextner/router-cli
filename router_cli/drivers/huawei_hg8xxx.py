@@ -66,7 +66,14 @@ from http.cookiejar import Cookie, CookieJar
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
-from .._errors import NotLoggedInError, RouterCliError, RouterError, UnsupportedError, internal
+from .._errors import (
+    NotLoggedInError,
+    RouterCliError,
+    RouterError,
+    UnsupportedError,
+    UsageError,
+    internal,
+)
 from ..http import HttpRequest, HttpTransport, Transport
 from ..models import (
     Device,
@@ -82,8 +89,9 @@ from ..models import (
     normalize_mac,
     uptime_seconds,
 )
+from . import huawei_write
 from ._huawei_lock import login_guard
-from .base import BaseDriver, Capability, SettingSpec
+from .base import BaseDriver, Capability, SettingSpec, WritePlan
 
 ROOT = "/"
 TOKEN_PATH = "/asp/GetRandCount.asp"
@@ -463,6 +471,46 @@ def _port_forward(index: int, rule: dict[str, str], ports: dict[str, str]) -> Po
     )
 
 
+def _listed_forwards(
+    rules: list[dict[str, str]], ports: dict[str, list[dict[str, str]]]
+) -> list[PortForward]:
+    return [
+        _port_forward(index, rule, port)
+        for index, rule in enumerate(rules)
+        for port in ports[rule["domain"]]
+    ]
+
+
+def _forward_target(rule: dict[str, str], ports: list[dict[str, str]]) -> dict[str, object]:
+    return {
+        "wan": rule["domain"].rsplit(".PortMapping.", 1)[0],
+        "external_ip": rule["ExternalIP"] or None,
+        "destination": rule["InClient"],
+        "enabled": rule["ProtMapEnabled"] == "1",
+        "source_ip": rule["RemoteHost"] or None,
+        "source_ip_end": rule["RemoteHostRange"] or None,
+        "ports": [
+            {
+                "protocol": port["Protocol"].lower(),
+                "external": port["ExternalPort"],
+                "destination": port["InternalPort"],
+                "source": port["ExternalSrcPort"] or None,
+            }
+            for port in ports
+        ],
+    }
+
+
+def _dmz_status(rows: list[dict[str, str]]) -> dict[str, Any]:
+    entries = []
+    for index, row in enumerate(rows):
+        host = row["DMZHostIPAddress"]
+        if not is_ipv4(host):
+            raise _setting_layout("DMZ host")
+        entries.append({"index": index, "host": host, "enabled": _enabled(row["DMZEnable"], "DMZ")})
+    return {"entries": entries}
+
+
 def pick(rows: list[dict[str, str]], *keys: str) -> str:
     """The first non-empty value of any of ``keys`` (case-insensitive) over ``rows``."""
     wanted = [k.lower() for k in keys]
@@ -538,13 +586,17 @@ class HuaweiHG8xxx(BaseDriver):
         "wan": "WAN connections: status, address, gateway, DNS (read-only)",
         "lan": "the gateway's own LAN address (read-only)",
         "dhcp": "the LAN DHCP server: on/off, pool, lease time, DNS (read-only)",
-        "dmz": "configured IPv4 DMZ entries (read-only)",
+        "dmz": "list or remove individual IPv4 DMZ entries",
+        "options": "UPnP on/off on supported firmware",
         "wifi-2g": "2.4 GHz radio: networks, channel, standard (read-only)",
         "wifi-5g": "5 GHz radio: networks, channel, standard (read-only)",
         "optical": "GPON optics: link, receive/transmit power, temperature (read-only)",
     }
+    unavailable_areas: ClassVar[frozenset[str]] = frozenset(
+        {"management", "wps", "firewall", "attack-protection"}
+    )
     notes: ClassVar[list[str]] = [
-        "read-only: status, WAN, LAN/DHCP, Wi-Fi, devices, optics, IPv4 forwards and DMZ",
+        "changes: UPnP on/off, remove one IPv4 port forward or DMZ entry; preview with --dry-run",
         "settings pages vary by firmware and account; a hidden page is not an empty list",
         "a login ends any other session of that account (a browser on the admin pages is "
         "logged out); router-cli logs out of the session it opened",
@@ -951,8 +1003,19 @@ class HuaweiHG8xxx(BaseDriver):
             )
         return list(out.values())
 
-    # ── settings areas (read-only) ───────────────────────────────────────────
+    # ── settings areas ───────────────────────────────────────────────────────
     def area_keys(self, area: str) -> list[SettingSpec]:
+        if area == "dmz":
+            return [
+                SettingSpec("entries", "DMZ rules: number, host address, enabled", writable=False),
+                SettingSpec("remove", "one rule number from `router dmz list`"),
+            ]
+        if area == "options":
+            return [
+                SettingSpec("upnp", "turn UPnP on or off on both instances"),
+                SettingSpec("main", "main UPnP instance enabled", writable=False),
+                SettingSpec("secondary", "secondary UPnP instance enabled", writable=False),
+            ]
         keys = {
             "wan": {
                 "connections": "every WAN connection: name, service, status, address",
@@ -971,7 +1034,6 @@ class HuaweiHG8xxx(BaseDriver):
                 "dns": "DNS servers handed to clients",
                 "domain": "LAN domain name",
             },
-            "dmz": {"entries": "DMZ rules: number, host address, enabled"},
             "optical": {
                 "link": "optical link status",
                 "rx_dbm": "received optical power (dBm)",
@@ -1001,6 +1063,7 @@ class HuaweiHG8xxx(BaseDriver):
             "lan": self._lan,
             "dhcp": self._dhcp,
             "dmz": self._dmz,
+            "options": self._upnp,
             "wifi-2g": lambda: self._radio("2.4GHz"),
             "wifi-5g": lambda: self._radio("5GHz"),
             "optical": self._optical,
@@ -1008,6 +1071,25 @@ class HuaweiHG8xxx(BaseDriver):
         if area not in readers:
             return super().read_area(area, show_secrets)
         return readers[area]()
+
+    def plan_area(self, area: str, changes: dict[str, str]) -> WritePlan:
+        if area == "options" and changes.keys() == {"upnp"}:
+            return huawei_write.set_upnp(self._upnp_page, self._headers(), changes["upnp"])
+        if area == "dmz":
+            index = changes.get("remove", "")
+            if len(changes) != 1 or not re.fullmatch(r"[0-9]{1,9}", index):
+                raise UsageError(
+                    what="Huawei DMZ removal needs one rule number",
+                    how="run `router dmz list`, then `router dmz set remove=<number> --dry-run`",
+                )
+            return self._plan_dmz_remove(int(index))
+        return super().plan_area(area, changes)
+
+    def _upnp_page(self) -> str:
+        return self._read(huawei_write.UPNP)
+
+    def _upnp(self) -> dict[str, bool | None]:
+        return huawei_write.upnp_status(huawei_write.upnp_flags(self._upnp_page()))
 
     def _wan(self) -> dict[str, Any]:
         connections = self._wan_connections()
@@ -1082,7 +1164,9 @@ class HuaweiHG8xxx(BaseDriver):
             "domain": pick(rows, "DomainName") or None,
         }
 
-    def _forward_records(self) -> tuple[list[dict[str, str]], dict[str, list[dict[str, str]]]]:
+    def _forward_records(
+        self,
+    ) -> tuple[str, list[dict[str, str]], dict[str, list[dict[str, str]]]]:
         switch = self._read(PORT_MAPPING)
         if not (_flag(switch, "PORTMAPPING_ENHANCED", "1") and _flag(switch, "tedataGuide", "0")):
             raise _setting_layout("port forwarding menu")
@@ -1122,35 +1206,82 @@ class HuaweiHG8xxx(BaseDriver):
             by_rule[owner].append(port)
         if any(not group for group in by_rule.values()):
             raise _setting_layout("port forwarding port list")
-        return rules, by_rule
+        return text, rules, by_rule
 
     def port_forwards(self) -> list[PortForward]:
-        rules, ports = self._forward_records()
-        return [
-            _port_forward(index, rule, port)
-            for index, rule in enumerate(rules)
-            for port in ports[rule["domain"]]
-        ]
+        _, rules, ports = self._forward_records()
+        return _listed_forwards(rules, ports)
 
-    def _dmz_records(self) -> list[dict[str, str]]:
+    def plan_port_forward_remove(self, index: int | None) -> WritePlan:
+        if index is None:
+            raise UnsupportedError(
+                what="clearing port forwarding is not offered to this account",
+                how="list the rules, then use `router port-forward rm <number> --dry-run`",
+            )
+        text, rules, ports = self._forward_records()
+        _listed_forwards(rules, ports)
+
+        def identities(
+            rows: list[dict[str, str]], groups: dict[str, list[dict[str, str]]]
+        ) -> list[huawei_write.RuleIdentity]:
+            return [huawei_write.rule_identity(row, groups[row["domain"]]) for row in rows]
+
+        def readback() -> tuple[list[huawei_write.RuleIdentity], object]:
+            _, current, current_ports = self._forward_records()
+            return identities(current, current_ports), _listed_forwards(current, current_ports)
+
+        return huawei_write.delete_rule(
+            text=text,
+            host=self.host,
+            page=PORT_MAPPING_ENHANCED,
+            label="port forwarding rule",
+            selector="portMappingInstrml",
+            index=index,
+            domains=[row["domain"] for row in rules],
+            identities=identities(rules, ports),
+            headers=self._headers(),
+            read_rules=readback,
+            preview=lambda i: _forward_target(rules[i], ports[rules[i]["domain"]]),
+        )
+
+    def _dmz_records(self) -> tuple[str, list[dict[str, str]]]:
         text = self._read(DMZ_PAGE)
         _plain_rules(text, "DMZ")
         fields = ("domain", "DMZEnable", "DMZHostIPAddress", "flag")
         rows = _rule_array(text, "IpDmzInfo", "stDMZInfo", fields)
         rows += _rule_array(text, "PppDmzInfo", "stDMZInfo", fields)
         _rule_domains(rows, rf"{_WAN_INSTANCE}\.X_HW_DMZ", "DMZ")
-        return rows
+        return text, rows
 
     def _dmz(self) -> dict[str, Any]:
-        entries = []
-        for index, row in enumerate(self._dmz_records()):
-            host = row["DMZHostIPAddress"]
-            if not is_ipv4(host):
-                raise _setting_layout("DMZ host")
-            entries.append(
-                {"index": index, "host": host, "enabled": _enabled(row["DMZEnable"], "DMZ")}
-            )
-        return {"entries": entries}
+        _, rows = self._dmz_records()
+        return _dmz_status(rows)
+
+    def _plan_dmz_remove(self, index: int) -> WritePlan:
+        text, rows = self._dmz_records()
+        _dmz_status(rows)
+
+        def readback() -> tuple[list[huawei_write.RuleIdentity], object]:
+            _, current = self._dmz_records()
+            return [huawei_write.rule_identity(row, []) for row in current], _dmz_status(current)
+
+        return huawei_write.delete_rule(
+            text=text,
+            host=self.host,
+            page=DMZ_PAGE,
+            label="DMZ entry",
+            selector="dmzInstrml",
+            index=index,
+            domains=[row["domain"] for row in rows],
+            identities=[huawei_write.rule_identity(row, []) for row in rows],
+            headers=self._headers(),
+            read_rules=readback,
+            preview=lambda i: {
+                "wan": rows[i]["domain"].removesuffix(".X_HW_DMZ"),
+                "destination": rows[i]["DMZHostIPAddress"],
+                "enabled": rows[i]["DMZEnable"] == "1",
+            },
+        )
 
     def _radio(self, band: str) -> dict[str, Any]:
         page = parse_data_page(self._read(WLAN_INFO))
