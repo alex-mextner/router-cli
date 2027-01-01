@@ -136,18 +136,38 @@ def entry(host: str) -> Entry | None:
 
 
 def default_host() -> str:
-    data = load_file()
-    default = data.get("default")
-    if isinstance(default, str) and default:
-        return default
-    routers = data["routers"]
-    return next(iter(routers)) if len(routers) == 1 else ""
+    default = load_file().get("default")
+    return default if isinstance(default, str) else ""
 
 
-def password_for(host: str, driver: str, user: str) -> str | None:
-    """The file's password for this host (if the user matches), else the keyring's."""
+def entry_is_for(found: Entry, driver: str) -> bool:
+    """Whether a file entry was saved for ``driver`` (an entry that names none is anyone's).
+
+    The file keeps ONE entry per host, so when the device behind an address changes (a
+    gateway swap) the entry still describes the old device: its user and password must not
+    be tried on the new one, where a few bad logins can lock the admin UI.
+    """
+    if not found.driver:
+        return True
+    from .drivers import ALIASES  # lazy: the drivers package imports the HTTP layer
+
+    def canonical(name: str) -> str:
+        return ALIASES.get(name.lower(), name.lower())
+
+    return canonical(found.driver) == canonical(driver)
+
+
+def password_for(host: str, driver: str, user: str, *, require_driver: bool = False) -> str | None:
+    """Use the matching file entry or the driver-specific keyring. Unverified targets
+    require a named driver in file credentials."""
     found = entry(host)
-    if found and found.password and (not user or not found.username or found.username == user):
+    if (
+        found
+        and found.password
+        and (found.driver or not require_driver)
+        and entry_is_for(found, driver)
+        and (not user or not found.username or found.username == user)
+    ):
         return found.password
     return keyring_get(key_for(driver, host, user))
 
@@ -187,7 +207,7 @@ def store(
     else:
         record["password"] = password
     data["routers"][key] = record
-    if make_default or not data.get("default"):
+    if make_default:
         data["default"] = key
     return where, save_file(data)
 
@@ -202,7 +222,7 @@ def remove(host: str) -> list[str]:
         removed.append("file")
         driver, user = str(found.get("driver", "")), str(found.get("username", ""))
         if data.get("default") == key:
-            data["default"] = next(iter(data["routers"]), "")
+            del data["default"]
         save_file(data)
         for store_ in keyring_stores():
             if store_.available():

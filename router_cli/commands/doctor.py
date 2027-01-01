@@ -2,45 +2,94 @@
 
 Checks, in order: Python, the credentials file (and its permissions), the OS keyring, the
 inventory database, the OUI table and icon rules, then the router itself — reachable,
-recognised, credentials stored, admin session usable. Every router check is a GET; doctor
-never logs in unless credentials are stored and the session is gone (then it logs in once,
-which is what every other command would do too).
+recognised, whether the driver configured for the host is the one that recognises it,
+credentials stored, admin session usable — and, when the host is the default gateway, whether
+it is still the box the inventory knows (a swapped gateway). Every router check is a GET;
+doctor never logs in unless credentials are stored for the driver that recognised the host
+and the session is gone (then it logs in once, which is what every other command would do
+too). A driver configured for another device than the one that answers (--driver,
+ROUTER_CLI_DRIVER, or the entry saved for this host in credentials.json after the gateway
+behind the address changed) is reported with its fix, and is never run against the host.
 """
 
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from ipaddress import ip_address
 from typing import Any
+from urllib.parse import urlsplit
 
-from .. import credentials, drivers, icons, oui
-from .._errors import EXIT_NETWORK, EXIT_OK, EXIT_PERMISSION, RouterCliError
-from ..http import HttpTransport
-from ..inventory import Inventory
+from .. import credentials, drivers, icons, oui, scan
+from .._errors import EXIT_NETWORK, EXIT_OK, EXIT_PERMISSION, EXIT_ROUTER, RouterCliError
+from ..config import default_gateway
+from ..http import HttpTransport, is_lan_host
+from ..inventory import GatewayChange, GatewaySighting, Inventory, to_epoch
+from ..lan import sweep
 from . import _common as C
 
 NAME = "doctor"
-SUMMARY = "check setup: credentials, keyring, database, OUI table, router reachability"
+SUMMARY = "check credentials, database, router reachability, its driver, a swapped gateway"
+
+# A gateway swap the inventory has already recorded stays a warning this long.
+SWAP_NEWS_DAYS = 30
 
 
 def _mark(ok: bool | None) -> str:
     return "✓" if ok else ("·" if ok is None else "✗")
 
 
+EPILOG = """\
+no router settings are changed; a login happens only when usable credentials are stored.
+For a recognised Huawei router at a local IP, doctor attempts one TCP connection to port 23.
+It sends no Telnet data or credentials.
+
+findings (a mark per check, `fix:` says what to run):
+  ✓ fine   ✗ broken   · worth knowing (an unset thing, a swapped gateway)
+  driver   the driver saved for the host (credentials.json), --driver or ROUTER_CLI_DRIVER
+           against the one whose GET-only probe recognises it. When they differ it is the
+           stale one that is wrong (typically after the gateway behind an address changed):
+           it is not run against the host, and the fix names the `router login` to run.
+  gateway  the default gateway's MAC (ARP table) against the inventory's history of
+           gateways: a new MAC / vendor means the router was replaced (`router discover`
+           records it, `router inventory update` polls the new box; the row stays a note
+           until both have happened). Only for the host that is the default gateway.
+
+exit codes: 0 all fine, 7 not reachable or no driver recognises the host, 8 no usable admin
+session, 10 the configured driver is not the one that answers
+
+--json prints {"ok": bool, "checks": [{"section", "check", "ok", "detail", "fix"}]}."""
+
+
+Check = Callable[..., None]  # check(section, name, ok, detail, fix="")
+
+
 def run(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(prog="router doctor", description=SUMMARY)
-    p.add_argument("--host")
-    p.add_argument("--driver")
-    p.add_argument("--user")
-    p.add_argument("--timeout", type=float, default=8.0)
-    p.add_argument("--no-router", action="store_true", help="skip the router checks")
-    p.add_argument("--json", action="store_true")
+    p = C.parser(NAME, SUMMARY, epilog=EPILOG)
+    p.add_argument("--host", help="router address (default: saved default, then the gateway)")
+    p.add_argument("--driver", help="driver to check (default: saved for the host, then detect)")
+    p.add_argument("--user", help="admin user (default: saved, then the driver's default)")
+    p.add_argument("--timeout", type=float, default=8.0, help="HTTP timeout in seconds")
+    p.add_argument("--no-router", action="store_true", help="only the local checks")
+    p.add_argument("--json", action="store_true", help="machine-readable report")
     args = p.parse_args(argv)
     checks: list[dict[str, Any]] = []
 
     def check(section: str, name: str, ok: bool | None, detail: str, fix: str = "") -> None:
         checks.append({"section": section, "check": name, "ok": ok, "detail": detail, "fix": fix})
 
+    _local_checks(check)
+    code = EXIT_OK if args.no_router else _router_checks(args, check)
+    _report(checks, code, as_json=args.json)
+    return code
+
+
+def _local_checks(check: Check) -> None:
     py_ok = sys.version_info >= (3, 11)
     check("local", "python", py_ok, sys.version.split()[0], "" if py_ok else "install Python 3.11+")
     try:
@@ -76,15 +125,12 @@ def run(argv: list[str]) -> int:
     except RouterCliError as exc:
         check("local", "icon rules", False, exc.what, exc.how)
 
-    code = EXIT_OK
-    if not args.no_router:
-        code = _router_checks(args, check)
 
-    if args.json:
-        C.emit_json(
-            {"ok": code == EXIT_OK and all(c["ok"] is not False for c in checks), "checks": checks}
-        )
-        return code
+def _report(checks: list[dict[str, Any]], code: int, as_json: bool) -> None:
+    if as_json:
+        ok = code == EXIT_OK and all(c["ok"] is not False for c in checks)
+        C.emit_json({"ok": ok, "checks": checks})
+        return
     section = ""
     for c in checks:
         if c["section"] != section:
@@ -93,47 +139,189 @@ def run(argv: list[str]) -> int:
         print(f"  {_mark(c['ok'])} {c['check']:<14} {c['detail']}")
         if c["fix"] and c["ok"] is not True:
             print(f"      fix: {c['fix']}")
-    return code
 
 
-def _router_checks(args: argparse.Namespace, check: Any) -> int:
+_Row = tuple[bool | None, str, str]  # (ok, detail, fix) of one doctor row
+
+
+@dataclass(frozen=True)
+class GatewayState:
+    """The default gateway as seen now (ARP) against what the inventory remembers."""
+
+    ip: str
+    mac: str | None  # None: the ARP table has no entry for it
+    vendor: str | None
+    history: list[GatewaySighting]
+    change: GatewayChange | None
+    polled_driver: str  # the driver of the last router poll of this address, "" if none
+    polled: str  # "<driver> <model>" of that poll
+    polled_at: str
+    gateway_since: str
+
+
+def _arp_mac(gateway: str) -> str | None:
+    neighbour = sweep.neighbors().get(gateway)
+    return neighbour.mac if neighbour and neighbour.mac else None
+
+
+def _poll_identity(router: dict[str, str | None], host: str) -> tuple[str, str]:
+    if router["host"] != host:
+        return "", ""
+    driver = router["driver"] or ""
+    return driver, f"{driver} {router['model'] or ''}".strip()
+
+
+def gateway_state(host: str) -> GatewayState | None:
+    """The state of ``host`` as the default gateway; None when there is nothing to judge:
+    it is not the default gateway, or the inventory has neither a gateway history nor a
+    router poll of this address to compare with. Read-only."""
+    gateway = default_gateway()
+    if not gateway or gateway != host:
+        return None
+    mac = _arp_mac(gateway)
+    try:
+        with Inventory() as inv:
+            history = inv.gateway_history()
+            change = inv.gateway_change(mac)
+            router = inv.router()
+            polled_at = inv.meta("last_poll") or ""
+            gateway_since = inv.meta("gateway.since") or ""
+    except (sqlite3.Error, OSError):
+        return None  # the "inventory db" row already reports a broken database
+    polled_driver, polled = _poll_identity(router, gateway)
+    if not history and not polled_driver:
+        return None
+    vendor = change.vendor if change else next((g.vendor for g in history if g.mac == mac), None)
+    return GatewayState(
+        gateway, mac, vendor, history, change, polled_driver, polled, polled_at, gateway_since
+    )
+
+
+def _judge_mac_swap(
+    state: GatewayState, change: GatewayChange, now: float, found: tuple[str, str] | None
+) -> _Row:
+    here = f"{state.mac} ({state.vendor or 'unknown vendor'})"
+    before = f"{change.previous.mac} ({change.previous.vendor or 'unknown vendor'})"
+    polled = f" (last router poll: {state.polled})" if state.polled else ""
+    when = change.previous.last_seen[:10]
+    if not change.recorded:
+        detail = (
+            f"the default gateway {state.ip} is now {here}; the inventory last saw {before} as "
+            f"the gateway on {when}{polled}: the router was replaced"
+        )
+        return None, detail, "run `router discover` to record the new gateway"
+    detail = (
+        f"{state.ip} is {here}; the inventory already recorded the swap: the gateway "
+        f"was {before} until {when}{polled}"
+    )
+    try:
+        age_days = (now - to_epoch(change.previous.last_seen)) / 86400
+    except ValueError:
+        age_days = 0.0
+    sampled_after_sighting = False
+    if found and state.polled_driver == found[0] and state.history and state.polled_at:
+        with suppress(ValueError):
+            first_sighted = state.gateway_since or state.history[0].last_seen
+            sampled_after_sighting = to_epoch(state.polled_at) >= to_epoch(first_sighted)
+    if age_days > SWAP_NEWS_DAYS or sampled_after_sighting:
+        return True, detail, ""
+    return (
+        None,
+        detail,
+        "run `router inventory update` so the inventory polls the new router (`router login` "
+        "for it first, if the credentials row says so)",
+    )
+
+
+def _judge_poll(state: GatewayState, found: tuple[str, str]) -> _Row:
+    """The driver that recognises the host is not the one of the inventory's last poll."""
+    label = f"{drivers.get(found[0]).vendor} {found[1]}".strip()
+    polled_on = f" ({state.polled_at[:10]})" if state.polled_at else ""
+    detail = (
+        f"{state.ip} answers as a {label} (driver {found[0]}), but the inventory's last "
+        f"router poll{polled_on} of this address was {state.polled}: the router was replaced"
+    )
+    fix = (
+        f"`router login --driver {found[0]} --host {state.ip}`, then `router inventory "
+        "update` so the inventory describes the new device"
+    )
+    return None, detail, fix
+
+
+def judge_gateway(
+    state: GatewayState, found: tuple[str, str] | None, now: float
+) -> tuple[bool | None, str, str] | None:
+    """(ok, detail, fix) for the gateway row, None for no row. A swap is a warning (None), not
+    a failure of the setup; one the inventory recorded more than SWAP_NEWS_DAYS ago is
+    history (True). Two signals: the gateway's MAC against the history of gateway MACs, and
+    the driver that recognises the host against the driver of the inventory's last poll."""
+    if state.change is not None:
+        return _judge_mac_swap(state, state.change, now, found)
+    if found and state.polled_driver and state.polled_driver != found[0]:
+        return _judge_poll(state, found)
+    if state.mac and state.history:
+        here = f"{state.mac} ({state.vendor or 'unknown vendor'})"
+        return True, f"{state.ip} is {here}, the gateway the inventory knows", ""
+    return None
+
+
+def _probe_host(args: argparse.Namespace, check: Check) -> tuple[str, tuple[str, str] | None] | int:
+    """(base URL, what the GET-only probes found) or the exit code of the step that failed."""
     try:
         base = C.resolve_host(args)
     except RouterCliError as exc:
         check("router", "address", False, exc.what, exc.how)
         return EXIT_NETWORK
     check("router", "address", True, base)
-    transport = HttpTransport(base, timeout=args.timeout)
     try:
-        found = drivers.detect(transport)
+        found = drivers.detect(HttpTransport(base, timeout=args.timeout))
     except RouterCliError as exc:
         check("router", "reachable", False, exc.why or exc.what, exc.how)
         return EXIT_NETWORK
     check("router", "reachable", True, "answers HTTP")
+    return base, found
+
+
+def _driver_checks(
+    args: argparse.Namespace, check: Check, base: str, found: tuple[str, str] | None
+) -> str | int:
+    """The driver and gateway rows. Returns the driver the rest of the checks run with, or
+    the exit code when the configured one is not (or no driver) for this host."""
+    host = credentials.host_key(base)
+    state = gateway_state(host)
+    gateway = judge_gateway(state, found, time.time()) if state else None
     try:
-        name = C.resolve_driver_name(args, base, transport)
-    except RouterCliError as exc:
+        configured = C.configured_driver(args, base)
+    except RouterCliError as exc:  # a driver name this version does not know
         check("router", "driver", False, exc.what, exc.how)
         return EXIT_NETWORK
-    detected = f"detected {found[1]}" if found else "not auto-detected"
-    check("router", "driver", True, f"{name} ({detected})")
+    verdict = C.judge_driver(host, configured, found, swapped=bool(gateway and gateway[0] is None))
+    check("router", "driver", verdict.ok, verdict.detail, verdict.fix)
+    if gateway:
+        check("router", "gateway", *gateway)
+    if verdict.name is None:
+        return EXIT_ROUTER if found else EXIT_NETWORK
+    return verdict.name
+
+
+def _session_checks(
+    args: argparse.Namespace, check: Check, base: str, name: str, found: tuple[str, str] | None
+) -> int:
     user = C.resolve_user(args, base, name)
-    has_creds = bool(credentials.password_for(base, name, user))
-    check(
-        "router",
-        "credentials",
-        has_creds or None,
-        f"{user}: {'stored' if has_creds else 'none stored'}",
-        "" if has_creds else "run `router login`",
-    )
     try:
-        driver = C.open_driver(args)
+        driver = C.open_driver(args, observed=found)
+        pair = driver.credentials() if driver.credentials else None
+        check(
+            "router",
+            "credentials",
+            True if pair else None,
+            f"{user}: {'stored and usable' if pair else 'no usable stored login'}",
+            "" if pair else "run `router login` or confirm the router with --driver",
+        )
         active = driver.session_active()
-        if not active and has_creds:
-            creds = driver.credentials() if driver.credentials else None
-            if creds:
-                driver.login(*creds)
-                active = driver.session_active()
+        if not active and pair:
+            driver.login(*pair)
+            active = driver.session_active()
         check(
             "router",
             "session",
@@ -146,6 +334,46 @@ def _router_checks(args: argparse.Namespace, check: Any) -> int:
         info = driver.info()
         check("router", "model", True, f"{info.vendor} {info.model} {info.firmware}".strip())
     except RouterCliError as exc:
-        check("router", "session", False, exc.what, exc.how)
+        check(
+            "router", "session", False, f"{exc.what}: {exc.why}" if exc.why else exc.what, exc.how
+        )
         return EXIT_PERMISSION
     return EXIT_OK
+
+
+def _lan_telnet(check: Check, base: str, timeout: float) -> None:
+    host = urlsplit(base).hostname or ""
+    if not is_lan_host(host):
+        return
+    try:
+        ip_address(host)
+    except ValueError:
+        return  # Do not resolve names for a check whose destination must stay on the LAN.
+    if scan.port_open(host, 23, min(timeout, 1.0)):
+        check(
+            "router",
+            "LAN Telnet",
+            None,
+            "Telnet answers on the local network (TCP port 23)",
+            "disable LAN Telnet in the router web UI if offered; the provider may hide this switch",
+        )
+    else:
+        check(
+            "router",
+            "LAN Telnet",
+            None,
+            "TCP port 23 did not answer; this does not prove Telnet is off",
+        )
+
+
+def _router_checks(args: argparse.Namespace, check: Check) -> int:
+    probed = _probe_host(args, check)
+    if isinstance(probed, int):
+        return probed
+    base, found = probed
+    name = _driver_checks(args, check, base, found)
+    if isinstance(name, int):
+        return name
+    if found and name == found[0] == "huawei_hg8xxx":
+        _lan_telnet(check, base, args.timeout)
+    return _session_checks(args, check, base, name, found)

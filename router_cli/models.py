@@ -119,8 +119,31 @@ class DocsisSummary:
     provisioning: dict[str, str] = field(default_factory=dict)
 
 
+def uptime_seconds(value: object) -> int | None:
+    """Reject counters that cannot be used to compute a plausible boot date."""
+    if (
+        isinstance(value, (float, int))
+        and not isinstance(value, bool)
+        and 0 <= value <= 100 * 366 * 86400
+    ):
+        return int(value)
+    return None
+
+
+def format_uptime(seconds: int) -> str:
+    """The uptime text of every driver: ``94 days 01h:25m:22s`` (the Ubee's own format)."""
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{days} days {hours:02d}h:{minutes:02d}m:{secs:02d}s"
+
+
 @dataclass
 class Status:
+    """What ``router status`` reports. ``uptime_s`` means the same on every driver: whole
+    seconds since the router booted (None: it does not say). ``uptime_text`` is that written
+    by :func:`format_uptime`; the Ubee's own text, which that format copies, is kept as is."""
+
     router: RouterInfo
     uptime_s: int | None = None
     uptime_text: str | None = None
@@ -180,6 +203,10 @@ class PortForward:
     protocol: str
     description: str = ""
     enabled: bool = True
+    source_ip: str | None = None
+    source_ip_end: str | None = None
+    source_port_start: int | None = None
+    source_port_end: int | None = None
 
 
 def to_json(value: Any) -> Any:

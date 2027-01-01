@@ -25,7 +25,7 @@ def _read(prompt: str, from_stdin: bool) -> str:
 
 
 def run(argv: list[str]) -> int:
-    p = C.parser(NAME, SUMMARY)
+    p = C.parser(NAME, SUMMARY, C.driver_epilog())
     p.add_argument(
         "--password-stdin",
         action="store_true",

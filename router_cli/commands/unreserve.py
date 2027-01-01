@@ -11,7 +11,7 @@ SUMMARY = "remove a static DHCP lease"
 
 
 def run(argv: list[str]) -> int:
-    p = C.parser(NAME, SUMMARY)
+    p = C.parser(NAME, SUMMARY, C.driver_epilog())
     p.add_argument("device", metavar="DEVICE", help=device_selector.HELP)
     C.add_router_args(p)
     C.add_write_args(p)

@@ -8,10 +8,11 @@
 
 ``update`` reads devices and static leases from the router (GET-only), merges them into
 the SQLite inventory, and (with ``--resolve``) looks up reverse-DNS/mDNS names for
-devices the router gives no name for. Concurrent updates are serialized by a lock file next
-to the database; one that finds a poll already running waits for it and reuses its result
-instead of polling the router again. ``list --json`` is the stable contract documented
-in :mod:`router_cli.inventory`.
+devices the router gives no name for. It also remembers the router's own uptime when the
+driver reports one (``router uptime`` turns those readings into restarts). Concurrent updates
+are serialized by a lock file next to the database; one that finds a poll already running
+waits for it and reuses its result instead of polling the router again. ``list --json`` is
+the stable contract documented in :mod:`router_cli.inventory`.
 """
 
 from __future__ import annotations
@@ -68,17 +69,31 @@ def resolve_names(devices: list[Device], timeout: float = 2.0) -> dict[str, str]
         return dict(names)
 
 
+def _read_uptime(driver: BaseDriver) -> int | None:
+    """The router's uptime for the poll to remember: a reading the router gives away with its
+    other pages (a driver that has none says so with an error), never a reason to fail the
+    poll."""
+    try:
+        return driver.uptime_s()
+    except RouterCliError:
+        return None
+
+
 def update(driver: BaseDriver, resolve: bool = False) -> dict[str, Any]:
     driver.require(Capability.DEVICES)
     info = driver.info()
+    uptime = _read_uptime(driver)
+    uptime_at = now_iso()
     devices = driver.devices()
     try:
-        reservations = driver.reservations() if driver.supports(Capability.RESERVE) else None
+        reservations = driver.reservations() if driver.supports(Capability.RESERVATIONS) else None
     except RouterCliError:
         reservations = None
     extra = resolve_names(devices) if resolve else {}
     with Inventory() as inv:
         result = inv.record_poll(info, devices, reservations, extra_names=extra, at=now_iso())
+        if uptime is not None:
+            inv.record_uptime(info.host, info.driver, uptime, at=uptime_at)
         return {
             "at": result.at,
             "router": inv.router(),
@@ -87,6 +102,7 @@ def update(driver: BaseDriver, resolve: bool = False) -> dict[str, Any]:
             "went_offline": result.went_offline,
             "reservations": None if reservations is None else len(reservations),
             "resolved_names": len(extra),
+            "uptime_s": uptime,
             "db": str(inv.path),
         }
 

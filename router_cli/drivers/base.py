@@ -35,6 +35,7 @@ class Capability(StrEnum):
     STATUS = "status"
     DEVICES = "devices"
     LEASES = "leases"
+    RESERVATIONS = "reservations"
     RESERVE = "reserve"
     PORT_FORWARD = "port-forward"
     PORT_FORWARD_ADD = "port-forward-add"
@@ -162,6 +163,14 @@ class BaseDriver:
         """Return a model string if the host looks like this family, else None. GET-only."""
         return None
 
+    def preflight(self) -> str | None:
+        """Look at the login BEFORE a password is asked for or sent (``router login`` calls
+        this first). GET-only. Raise a diagnosed error when logging in could not work or would
+        be unsafe — a locked login, a login flow router-cli cannot speak — so nobody types a
+        password for nothing. Return a line worth showing the user (what the router said about
+        its login), or None."""
+        return None
+
     def login(self, user: str, password: str) -> None:
         raise unsupported(self.name, "login")
 
@@ -186,6 +195,14 @@ class BaseDriver:
 
     def status(self) -> Status:
         raise unsupported(self.name, "status")
+
+    def uptime_s(self) -> int | None:
+        """Seconds since the router booted, or None when it does not say.
+
+        The cheapest read that has it: ``inventory update`` samples it on every poll and
+        ``router uptime`` shows it, so a driver whose ``status()`` is dear overrides this.
+        """
+        return self.status().uptime_s
 
     def devices(self) -> list[Device]:
         raise unsupported(self.name, "devices")

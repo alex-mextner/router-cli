@@ -11,7 +11,9 @@ Per MAC it tracks first/last seen, whether it is online, every IP and name it ha
 interface, its static lease, the OUI vendor, whether the MAC is randomised, local aliases
 (name/icon), the HTTP(S) services ``router scan`` found (with their health), what discovery
 learned (``discovery``), how it is connected (``links``), presence samples (``presence``,
-one row per device per sweep) and traffic counters (``traffic``).
+one row per device per sweep) and traffic counters (``traffic``). Beside the devices it keeps
+the routers' own uptime (``uptimes``: one reading per router poll, more from ``router uptime
+--record``), from which :mod:`router_cli.uptime` tells when a router restarted.
 
 ONLINE
     A sweep of the LAN is ground truth: once ``router discover`` runs (every 5 minutes from a
@@ -90,6 +92,7 @@ from typing import Any
 from . import fingerprint, icons, oui
 from .config import db_path
 from .models import Device, Reservation, RouterInfo, is_random_mac, normalize_mac
+from .uptime import Reading
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -147,6 +150,10 @@ CREATE TABLE IF NOT EXISTS traffic (
     mac TEXT NOT NULL, t INTEGER NOT NULL, rx_bytes INTEGER, tx_bytes INTEGER,
     rx_rate REAL, tx_rate REAL, source TEXT, PRIMARY KEY (mac, t)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS router_uptimes (
+    host TEXT NOT NULL, driver TEXT NOT NULL, t INTEGER NOT NULL, uptime_s INTEGER NOT NULL,
+    PRIMARY KEY (host, driver, t)
+) WITHOUT ROWID;
 """
 # Columns added after the first release (created by _migrate on older databases).
 SERVICE_COLUMNS = {
@@ -163,6 +170,7 @@ GRACE_S = 660  # a device missing from a single 5-minute sweep is still online
 DISCOVER_FRESH_S = 1200  # a sweep this recent makes sweeps (not router polls) the truth
 KEEP_PRESENCE_S = 120 * 86400
 KEEP_TRAFFIC_S = 60 * 86400
+KEEP_UPTIME_S = 400 * 86400  # one reading an hour is 9 000 rows a year: keep over a year
 MAX_EVIDENCE = 8
 
 
@@ -228,6 +236,33 @@ class DiscoveryResult:
     online: int
     new: list[str]
     went_offline: list[str]
+
+
+@dataclass(frozen=True)
+class GatewaySighting:
+    """A MAC that ``router discover`` flagged as the default gateway."""
+
+    mac: str
+    vendor: str | None  # the OUI vendor of the MAC
+    last_seen: str  # ISO time of the last sweep that saw it as the gateway
+
+
+@dataclass(frozen=True)
+class GatewayChange:
+    """The default gateway is not the box the inventory knew: it was swapped."""
+
+    mac: str  # the gateway's MAC now
+    vendor: str | None
+    previous: GatewaySighting  # the gateway it replaced
+    recorded: bool  # a discover run has already seen ``mac`` as the gateway
+
+
+def _same_box(a: str, b: str, span: int = 16) -> bool:
+    """One gateway's interfaces and radios: the same first five octets, last octets within
+    ``span`` (the rule of ``commands.discover._near``, which sits above this module)."""
+    if a == b:
+        return True
+    return a[:14] == b[:14] and abs(int(a[15:], 16) - int(b[15:], 16)) <= span
 
 
 def _driver_vendor(driver: str | None) -> str | None:
@@ -609,6 +644,11 @@ class Inventory:
     def _save_fact(self, mac: str, source: str, value: Any, at: str) -> None:
         if source == "mdns":
             value = _merge_mdns(self.fact(mac, "mdns"), value)
+        if source == "net" and isinstance(value, dict) and value.get("gateway"):
+            current = self.meta("gateway.mac")
+            if not current or not _same_box(current, mac):
+                self._set_meta("gateway.mac", mac)
+                self._set_meta("gateway.since", at)
         self.db.execute(
             "INSERT OR REPLACE INTO discovery (mac, source, value, updated_at) VALUES (?, ?, ?, ?)",
             (mac, source, json.dumps(value, ensure_ascii=False, sort_keys=True), at),
@@ -746,6 +786,67 @@ class Inventory:
                 }
             )
         return out
+
+    def gateway_history(self) -> list[GatewaySighting]:
+        """Every MAC a discover run ever flagged as the default gateway, newest first. A
+        replaced gateway stays listed with the time of the last sweep that saw it."""
+        out: list[GatewaySighting] = []
+        for r in self.db.execute(
+            "SELECT x.mac, x.value, x.updated_at, d.vendor FROM discovery x "
+            "LEFT JOIN devices d ON d.mac = x.mac WHERE x.source = 'net' "
+            "ORDER BY x.updated_at DESC, x.mac"
+        ):
+            try:
+                value = json.loads(r["value"] or "{}")
+            except ValueError:
+                continue
+            if value.get("gateway"):
+                mac = str(r["mac"])
+                vendor = r["vendor"] or oui.vendor(mac)
+                out.append(GatewaySighting(mac, vendor, str(r["updated_at"] or "")))
+        return out
+
+    def gateway_change(self, mac: str | None) -> GatewayChange | None:
+        """Compare the default gateway's MAC now (from the ARP table) with the history.
+
+        None: there is nothing to compare, or it is the same box (also under another of its
+        interface MACs). Otherwise the gateway was swapped: ``recorded`` tells whether a
+        discover run has seen the new box as the gateway yet, ``previous`` is the one it
+        replaced as of its last sweep. Read-only."""
+        history = self.gateway_history()
+        if not mac or not history:
+            return None
+        now = normalize_mac(mac)
+        vendor = oui.vendor(now)
+        if not _same_box(now, history[0].mac):
+            return GatewayChange(now, vendor, history[0], recorded=False)
+        older = next((g for g in history[1:] if not _same_box(now, g.mac)), None)
+        return GatewayChange(now, vendor, older, recorded=True) if older else None
+
+    def record_uptime(
+        self, host: str, driver: str, uptime_s: int, *, at: str | None = None
+    ) -> None:
+        """Keep uptime by router family so a replacement at the same address starts afresh."""
+        t = to_epoch(at or now_iso())
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO router_uptimes(host, driver, t, uptime_s) "
+                "VALUES (?, ?, ?, ?)",
+                (host, driver, t, uptime_s),
+            )
+            self.db.execute("DELETE FROM router_uptimes WHERE t < ?", (t - KEEP_UPTIME_S,))
+
+    def uptime_readings(
+        self, host: str, driver: str, since: datetime | None = None
+    ) -> list[Reading]:
+        """The readings for this host and router family, oldest first."""
+        floor = int(since.timestamp()) if since else 0
+        rows = self.db.execute(
+            "SELECT t, uptime_s FROM router_uptimes WHERE host = ? AND driver = ? AND t >= ? "
+            "ORDER BY t",
+            (host, driver, floor),
+        )
+        return [Reading(datetime.fromtimestamp(r["t"], UTC), int(r["uptime_s"])) for r in rows]
 
     def protected_ips(self) -> set[str]:
         """Addresses no scan / probe may touch: the gateway and its other interfaces."""

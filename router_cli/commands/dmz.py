@@ -5,5 +5,14 @@ from __future__ import annotations
 from . import _area
 
 NAME = "dmz"
-SUMMARY = "show/set the DMZ host (set host=192.168.0.50 or host=off)"
-run = _area.make(NAME, SUMMARY, _area.fixed("dmz"))
+SUMMARY = "show DMZ settings or set the supported router's DMZ host"
+_run = _area.make(
+    NAME,
+    SUMMARY,
+    _area.fixed("dmz"),
+    epilog="Use `router dmz list` to read configured entries. On Huawei this command is read-only.",
+)
+
+
+def run(argv: list[str]) -> int:
+    return _run(["show", *argv[1:]] if argv[:1] == ["list"] else argv)
