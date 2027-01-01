@@ -96,6 +96,12 @@ class RouterError(RouterCliError):
     exit_code = EXIT_ROUTER
 
 
+class PostOutcomeUnknownError(RouterCliError):
+    """The device answered the POST but its final result could not be established."""
+
+    exit_code = EXIT_ROUTER
+
+
 class SafetyError(RouterCliError):
     """A request router-cli refuses to send at all (logout, reboot pages, stray writes)."""
 
